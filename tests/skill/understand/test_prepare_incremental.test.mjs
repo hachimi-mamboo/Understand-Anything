@@ -1619,3 +1619,173 @@ describe('finalize rollback after the graph is saved', { timeout: 30_000 }, () =
     expect(readFileSync(f.fingerprintPath, 'utf-8')).toBe(corrupted);
   });
 });
+
+describe('shell script tree-sitter and grammarless script safety', { timeout: 30_000 }, () => {
+  it('classifies comment-only and internal log-only .sh edits as COSMETIC with SKIP', () => {
+    const initial = [
+      '#!/usr/bin/env bash',
+      'source ./lib.sh',
+      '',
+      'deploy() {',
+      '  echo "starting deploy"',
+      '  run_step',
+      '}',
+      '',
+    ].join('\n');
+    const { root, baseCommit } = setupRepository({
+      'scripts/deploy.sh': initial,
+      'scripts/lib.sh': 'run_step() {\n  echo "ok"\n}\n',
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+    });
+
+    const initialFp = JSON.parse(readFileSync(join(root, '.ua', 'fingerprints.json'), 'utf-8'));
+    expect(initialFp.files['scripts/deploy.sh'].hasStructuralAnalysis).toBe(true);
+    expect(initialFp.files['scripts/deploy.sh'].functions.map(fn => fn.name)).toEqual(['deploy']);
+
+    writeProjectFile(root, 'scripts/deploy.sh', [
+      '#!/usr/bin/env bash',
+      '# updated comment only',
+      'source ./lib.sh',
+      '',
+      'deploy() {',
+      '  echo "internal log message changed"',
+      '  run_step',
+      '}',
+      '',
+    ].join('\n'));
+    const headCommit = commit(root, 'comment and log-only shell edit');
+
+    const { plan, changedFiles } = prepare(root, baseCommit);
+    expect(plan.action).toBe('SKIP');
+    expect(plan.cosmeticFiles).toEqual(['scripts/deploy.sh']);
+    expect(plan.filesToReanalyze).toEqual([]);
+    expect(changedFiles).toEqual([]);
+
+    run(process.execPath, [finalizeScript, root], root);
+    const meta = JSON.parse(readFileSync(join(root, '.ua', 'meta.json'), 'utf-8'));
+    expect(meta.gitCommitHash).toBe(headCommit);
+  });
+
+  it('preserves surviving .sh unowned function nodes and confirms genuine .sh function deletions', () => {
+    const path = 'scripts/deploy.sh';
+    const initial = [
+      '#!/usr/bin/env bash',
+      'keep() {',
+      '  echo "keep"',
+      '}',
+      'removed() {',
+      '  echo "removed"',
+      '}',
+      '',
+    ].join('\n');
+    const f = symbolFixture(2, { [path]: initial });
+    const previous = JSON.parse(f.persisted()[0]);
+    const fileNode = previous.nodes.find(node => node.id === `file:${path}`);
+    const keepNode = {
+      id: `function:${path}:keep`,
+      name: 'keep',
+      type: 'function',
+      filePath: path,
+      lineRange: [2, 4],
+      summary: 'keep helper',
+      tags: ['shell'],
+      complexity: 'simple',
+    };
+    const removedNode = {
+      ...keepNode,
+      id: `function:${path}:removed`,
+      name: 'removed',
+      lineRange: [5, 7],
+      summary: 'removed helper',
+    };
+    previous.nodes.push(keepNode, removedNode);
+    previous.edges.push(
+      { source: fileNode.id, target: keepNode.id, type: 'contains', direction: 'forward', weight: 1 },
+      { source: fileNode.id, target: removedNode.id, type: 'contains', direction: 'forward', weight: 1 },
+    );
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, path, [
+      '#!/usr/bin/env bash',
+      '# shifted lines and added sibling function',
+      'VAR=1',
+      'keep() {',
+      '  echo "keep"',
+      '}',
+      'added() {',
+      '  echo "added"',
+      '}',
+      '',
+    ].join('\n'));
+    const head = commit(f.root, 'add sibling shell function and delete removed');
+
+    const { plan } = prepare(f.root, f.baseCommit);
+    expect(plan.action).toBe('PARTIAL_UPDATE');
+    expect(plan.filesToReanalyze).toEqual([path]);
+
+    const addedNode = {
+      ...keepNode,
+      id: `function:${path}:added`,
+      name: 'added',
+      lineRange: [7, 9],
+      summary: 'added helper',
+    };
+    f.write('batch-1.json', {
+      nodes: [fileNode, { ...keepNode, lineRange: [4, 6] }, addedNode],
+      edges: [
+        { source: fileNode.id, target: keepNode.id, type: 'contains', direction: 'forward', weight: 1 },
+        { source: fileNode.id, target: addedNode.id, type: 'contains', direction: 'forward', weight: 1 },
+      ],
+    });
+
+    run(python, [mergeScript, f.root], f.root);
+    const report = f.read('incremental-symbol-report.json');
+    expect(report.ok).toBe(true);
+    expect(report.files.find(file => file.filePath === path).missing).toEqual([
+      expect.objectContaining({ id: removedNode.id, status: 'deleted' }),
+    ]);
+
+    run(process.execPath, [finalizeScript, f.root], f.root);
+    const [graph, fingerprints, meta] = f.persisted().map(JSON.parse);
+    expect(graph.nodes.some(node => node.id === keepNode.id)).toBe(true);
+    expect(graph.nodes.some(node => node.id === addedNode.id)).toBe(true);
+    expect(graph.nodes.some(node => node.id === removedNode.id)).toBe(false);
+    for (const baseline of [graph.project, fingerprints, meta]) expect(baseline.gitCommitHash).toBe(head);
+  });
+
+  it('keeps conservative structural classification and symbol-loss blocking for remaining grammarless .ps1 scripts', () => {
+    const path = 'scripts/setup.ps1';
+    const f = symbolFixture(2, { [path]: 'function Run-Setup {\n  Write-Output "hi"\n}\n' });
+    const previous = JSON.parse(f.persisted()[0]);
+    expect(JSON.parse(f.persisted()[1]).files[path].hasStructuralAnalysis).toBe(false);
+
+    const legacyFn = {
+      id: `function:${path}:Run-Setup`,
+      name: 'Run-Setup',
+      type: 'function',
+      filePath: path,
+      summary: 'legacy ps1 function',
+      tags: ['powershell'],
+      complexity: 'simple',
+    };
+    previous.nodes.push(legacyFn);
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, path, '# comment edit\nWrite-Output "done"\n');
+    commit(f.root, 'edit powershell script');
+    const before = f.persisted();
+
+    const { plan } = prepare(f.root, f.baseCommit);
+    expect(plan.filesToReanalyze).toContain(path);
+
+    f.write('batch-1.json', {
+      nodes: [previous.nodes.find(node => node.id === `file:${path}`)],
+      edges: [],
+    });
+    expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing[0].status).toBe('unknown');
+    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+  });
+});

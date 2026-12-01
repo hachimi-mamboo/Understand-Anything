@@ -40,5 +40,12 @@ export function registerAllParsers(registry: PluginRegistry): void {
   registry.register(new ProtobufParser());
   registry.register(new TerraformParser());
   registry.register(new MakefileParser());
-  registry.register(new ShellParser());
+  // Preserve higher-precedence parsers (e.g. TreeSitterPlugin) for "shell"
+  // while still routing "jenkinsfile" to ShellParser when needed.
+  const unclaimedShellLanguages = new ShellParser().languages.filter(
+    (lang) => !registry.getPluginForLanguage(lang),
+  );
+  if (unclaimedShellLanguages.length > 0) {
+    registry.register(new ShellParser(unclaimedShellLanguages));
+  }
 }

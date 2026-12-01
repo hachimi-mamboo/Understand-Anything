@@ -134,14 +134,9 @@ Read `$UA_DIR/tmp/ua-file-extract-results-<batchIndex>.json`. The output format 
 
 When any of these arrays is present and non-empty, you MUST iterate it and emit nodes for the significant entries (don't just create the parent file node and call it done). The corresponding `metrics.serviceCount` / `metrics.endpointCount` / `metrics.resourceCount` / `metrics.stepCount` / `metrics.definitionCount` fields tell you how many were extracted at a glance.
 
-**Supported file categories:** The bundled script handles all file categories — `code` (10 languages with tree-sitter: TypeScript, JavaScript, Python, Go, Rust, Java, Ruby, PHP, C/C++, C#), `config`, `docs`, `infra`, `data`, `script`, and `markup`. For languages without tree-sitter support (Swift, Kotlin, PowerShell, Batch, shell scripts of fileCategory `script`), the script outputs basic metrics with empty structural data — you MUST then read the source and supplement at least the function definitions, so these files don't end up as bare `file` nodes:
+**Supported file categories:** The bundled script handles all file categories — `code` (languages with tree-sitter grammars: TypeScript, JavaScript, Python, Go, Rust, Java, Ruby, PHP, C/C++, C#, Dart, Kotlin, Swift, and Scala), `config`, `docs`, `infra`, `data`, `script` (shell scripts `.sh`, `.bash`, and `.zsh` are handled by tree-sitter via the bundled script), and `markup`.
 
-- **PowerShell** (`.ps1`): match top-level `function NAME { ... }` blocks (case-insensitive); name = `NAME`, params from the param block when present
-- **Bash / shell** (`.sh`, `.bash`): match top-level `NAME() { ... }` and `function NAME { ... }`
-- **Batch** (`.bat`, `.cmd`): match `:LABEL` lines as call targets
-- **Swift / Kotlin**: match top-level `func NAME(` / `fun NAME(`
-
-Treat these the same as tree-sitter-derived functions for node creation (Step 2 significance filter still applies — only emit `function:` nodes for those exceeding the threshold).
+For shell scripts (`.sh`, `.bash`, `.zsh`) handled by tree-sitter, create `function:` nodes directly from the script's extracted functions under the Step 2 significance filter (and preserve any existing `previousSymbols` on incremental updates). For remaining grammarless script languages without tree-sitter support (**PowerShell** `.ps1`, `.psm1`, `.psd1` and **Batch** `.bat`, `.cmd`), emit file-level `file:` nodes with thorough summaries describing purpose, entry points, and operational behavior rather than synthesizing forced unowned `function:` sub-nodes (on incremental updates, still account for any pre-existing `previousSymbols` already in the graph).
 
 ---
 
@@ -240,7 +235,7 @@ If the structural data reveals notable language-specific patterns (e.g., many ge
 
 ### Step 2 -- Create Function and Class Nodes
 
-For significant functions and classes from the script output (code files only), create `function:` and `class:` nodes.
+For significant functions and classes from the script output (code files and tree-sitter-backed scripts), create `function:` and `class:` nodes.
 
 **Significance filter** -- only create nodes for:
 - Functions/methods with 10+ lines (skip trivial one-liners)

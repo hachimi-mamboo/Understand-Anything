@@ -42,7 +42,7 @@ Tests must assert positive and negative outcomes for each recognizer rather than
 
 `symbol-evidence.ts` connects that table to structural declarations and runtime effects. `symbol-coverage.ts` records unhandled named declaration surfaces and opaque expansion constructs. An unextracted callable/class is a coverage gap even after a successful parse; a reference or parameter name is not. Missing or malformed coverage is rejected. The comparator consumes this evidence without walking an AST.
 
-The current declaration-coverage adapters cover JavaScript/JSX, TypeScript/TSX, Ruby, Python, Go, Rust and C++. Other grammars may parse and preserve known graph descriptors, but cannot automatically authorize an omitted symbol's deletion until a coverage adapter is supplied. Unsupported expansion/qualification remains uncertain; this is a conservative deletion gate, not a compiler or runtime equivalence checker.
+The current declaration-coverage adapters cover JavaScript/JSX, TypeScript/TSX, Ruby, Python, Go, Rust, C++ and Shell. Other grammars may parse and preserve known graph descriptors, but cannot automatically authorize an omitted symbol's deletion until a coverage adapter is supplied. Unsupported expansion/qualification remains uncertain; this is a conservative deletion gate, not a compiler or runtime equivalence checker.
 
 ## Interpretation limits
 

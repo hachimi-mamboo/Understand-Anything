@@ -32,12 +32,40 @@ const PY_DYNAMIC_NAMESPACES = new Set(["__globals__", "f_globals", "f_locals", "
 const JS_EVALUATORS = new Set(["eval", "Function"]);
 const PY_EVALUATORS = new Set(["eval", "exec"]);
 
+/** Unwrap static bash command words/strings (including `\eval`, `"eval"`, `'eval'`). */
+function shellStaticWord(node: Node | null | undefined): string | null {
+  if (!node) return null;
+  if (node.type === "command_name") {
+    return node.namedChildCount === 1 ? shellStaticWord(node.namedChildren[0]) : null;
+  }
+  if (node.type === "word") {
+    if (node.text.includes("$") || node.text.includes("`")) return null;
+    return node.text.replace(/\\(.)/g, "$1");
+  }
+  if (node.type === "raw_string") {
+    return node.text.length >= 2 && node.text.startsWith("'") && node.text.endsWith("'")
+      ? node.text.slice(1, -1)
+      : null;
+  }
+  if (node.type === "string") {
+    if (!node.text.startsWith('"') || !node.text.endsWith('"') || node.text.length < 2) return null;
+    if (node.namedChildren.some(child => child.type !== "string_content")) return null;
+    return node.text.slice(1, -1).replace(/\\(["\\$`\n])/g, "$1");
+  }
+  if (node.type === "concatenation") {
+    const parts = node.namedChildren.map(shellStaticWord);
+    return parts.every((part): part is string => part !== null) ? parts.join("") : null;
+  }
+  return null;
+}
+
 /** One AST walk emits scoped possibilities, never file-wide text matches. */
 export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis, language: string): SymbolEvidence {
   const effects: SymbolEvidenceEntry[] = [];
   const isJS = ["javascript", "typescript", "tsx"].includes(language);
   const isRuby = language === "ruby";
   const isPython = language === "python";
+  const isShell = language === "shell";
   const scopes = buildSymbolScopes(root, language);
   const coverage: SymbolEvidence["coverage"] = { profile: "structural-declarations-v1", gaps: [] };
   const classes: SymbolEvidence["classes"] = [];
@@ -240,6 +268,27 @@ export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis,
         consume(callee); add(node, UNKNOWN_SCOPE, null, "Dynamic code or class evaluation", null);
       } else if (access && access.name === null) {
         consume(callee); add(node, UNKNOWN_SCOPE, null, "Computed callee may select a runtime installer", null);
+      }
+    }
+    if (isShell) {
+      // `source` / `.` is treated as static import, not dynamic evaluation.
+      if (node.type === "command") {
+        const cmd = shellStaticWord(node.childForFieldName("name"));
+        let firstArg: Node | null = null;
+        for (let i = 0; i < node.childCount; i++) {
+          if (node.fieldNameForChild(i) === "argument") {
+            firstArg = node.child(i);
+            break;
+          }
+        }
+        if (cmd === "eval" || ((cmd === "builtin" || cmd === "command") && shellStaticWord(firstArg) === "eval")) {
+          add(node, UNKNOWN_SCOPE, null, "Dynamic shell evaluation", null);
+        }
+      } else if (node.type === "variable_assignment") {
+        const lhs = node.childForFieldName("name");
+        if (lhs?.type === "subscript" && lhs.childForFieldName("name")?.text === "functions") {
+          add(node, UNKNOWN_SCOPE, null, "Dynamic shell function map assignment", null);
+        }
       }
     }
     // References to installers may escape through aliases. Direct calls were

@@ -684,4 +684,22 @@ describe("registerAllParsers", () => {
     expect(registry.getSupportedLanguages()).toContain("makefile");
     expect(registry.getSupportedLanguages()).toContain("shell");
   });
+
+  it("does not let ShellParser overwrite an already-registered shell plugin", () => {
+    const registry = new PluginRegistry();
+    const customShellPlugin = {
+      name: "tree-sitter",
+      languages: ["shell"],
+      analyzeFile: () => ({ functions: [], classes: [], imports: [], exports: [] }),
+    };
+    registry.register(customShellPlugin);
+    registerAllParsers(registry);
+
+    expect(registry.getPluginForLanguage("shell")).toBe(customShellPlugin);
+    expect(registry.getPluginForLanguage("jenkinsfile")?.name).toBe("shell-parser");
+    // Unregistering another parser rebuilds languageMap from registered plugins
+    // and must not let ShellParser reclaim "shell".
+    registry.unregister("markdown-parser");
+    expect(registry.getPluginForLanguage("shell")).toBe(customShellPlugin);
+  });
 });

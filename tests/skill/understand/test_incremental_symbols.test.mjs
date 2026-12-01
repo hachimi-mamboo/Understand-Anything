@@ -279,4 +279,43 @@ describe('incremental symbol matching', () => {
     const previous = { filePath, nodes: [node('foo', { filePath, id: `function:${filePath}:foo` })], edges: [] };
     expect(compareFileSymbols(previous, { filePath, nodes: [], edges: [] }, before, after).missing[0].status).toBe('deleted');
   });
+
+  it.each(['sh', 'bash', 'zsh'])('verifies unowned .%s shell functions across preservation, omission, and deletion', extension => {
+    const filePath = `scripts/deploy.${extension}`;
+    const fnNode = (name, extra = {}) => node(name, { filePath, id: `function:${filePath}:${name}`, ...extra });
+    const beforeSource = '#!/usr/bin/env bash\nrun() {\n  echo "run"\n}\nkeep() {\n  echo "keep"\n}\n';
+    const shiftedSource = '#!/usr/bin/env bash\n# header comment\nVAR=1\nrun() {\n  echo "run"\n}\nkeep() {\n  echo "keep"\n}\n';
+    const deletedRunSource = '#!/usr/bin/env bash\nVAR=1\nkeep() {\n  echo "keep"\n}\n';
+
+    const base = parser.analyzeFileStrict(filePath, beforeSource);
+    const shifted = parser.analyzeFileStrict(filePath, shiftedSource);
+    const deleted = parser.analyzeFileStrict(filePath, deletedRunSource);
+    expect(base.status).toBe('succeeded');
+    expect(shifted.status).toBe('succeeded');
+    expect(deleted.status).toBe('succeeded');
+
+    // Surviving unowned shell function passes preservation across shifted lines.
+    expect(compareFileSymbols(
+      { filePath, nodes: [fnNode('keep', { lineRange: [5, 7] })], edges: [] },
+      { filePath, nodes: [fnNode('keep', { lineRange: [7, 9] })], edges: [] },
+      base,
+      shifted,
+    ).missing).toEqual([]);
+
+    // Omitting a still-present shell function reports still-present (not deleted).
+    expect(compareFileSymbols(
+      { filePath, nodes: [fnNode('run'), fnNode('keep')], edges: [] },
+      { filePath, nodes: [fnNode('keep')], edges: [] },
+      base,
+      shifted,
+    ).missing).toEqual([expect.objectContaining({ name: 'run', status: 'still-present' })]);
+
+    // Genuine deletion confirms cleanly as deleted.
+    expect(compareFileSymbols(
+      { filePath, nodes: [fnNode('run'), fnNode('keep')], edges: [] },
+      { filePath, nodes: [fnNode('keep')], edges: [] },
+      base,
+      deleted,
+    ).missing).toEqual([expect.objectContaining({ name: 'run', status: 'deleted' })]);
+  });
 });

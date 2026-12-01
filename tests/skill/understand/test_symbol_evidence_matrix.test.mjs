@@ -469,4 +469,92 @@ describe('scoped symbol evidence contract', () => {
     expect(classify('py', `${shells.py}B[k] = 1\nsetattr(B, "r" + "un", None)\n`).result.missing[0].status).toBe('deleted');
   });
 
+  it.each(['sh', 'bash', 'zsh'])('confirms genuine .%s shell function deletion beside ordinary statements while blocking unsafe cases', extension => {
+    const beforeSource = `#!/usr/bin/env bash
+source ./lib.sh
+run() {
+  echo "running"
+}
+keep() {
+  echo "keeping"
+}
+`;
+    const safeAfter = `#!/usr/bin/env bash
+# updated comment
+source ./lib.sh
+VAR=1
+ARR=(one two)
+ARR[0]=zero
+export X=2
+readonly R=3
+declare -a D=(1 2)
+if [ -n "$X" ]; then
+  for i in 1 2; do
+    echo "run $i"
+  done
+fi
+keep() {
+  local y=3
+  case "$y" in
+    3) echo "keeping" ;;
+  esac
+}
+`;
+    expect(classify(extension, safeAfter, { beforeSource, name: 'run' }).result.missing[0].status).toBe('deleted');
+
+    // Preserved shell function passes without error even when shifted by comments/statements.
+    expect(classify(extension, safeAfter, {
+      beforeSource,
+      name: 'keep',
+      newNodes: [{ id: `function:src/example.${extension}:keep`, name: 'keep', type: 'function', filePath: `src/example.${extension}` }],
+    }).result.missing).toEqual([]);
+
+    // Escaped function name, syntax error, and empty extraction remain unknown.
+    expect(classify(extension, String.raw`r\un() { echo 1; }` + '\nkeep() { echo 2; }\n', {
+      beforeSource, name: 'run',
+    }).result.missing[0].status).toBe('unknown');
+    const path = `src/example.${extension}`;
+    const prevRun = {
+      filePath: path,
+      nodes: [{ id: `function:${path}:run`, type: 'function', name: 'run', filePath: path }],
+      edges: [],
+    };
+    const base = parser.analyzeFileStrict(path, beforeSource);
+    const broken = parser.analyzeFileStrict(path, 'keep() {');
+    expect(broken.status).toBe('failed');
+    expect(compareFileSymbols(prevRun, { filePath: path, nodes: [], edges: [] }, base, broken).missing[0].status).toBe('unknown');
+    expect(classify(extension, '# only comments\n', { beforeSource, name: 'run' }).result.missing[0].status).toBe('unknown');
+  });
+
+  it.each(['sh', 'bash', 'zsh'])('blocks .%s deletion under dynamic shell eval or zsh function map writes while allowing source/.', extension => {
+    const beforeSource = '#!/usr/bin/env bash\nfoo() {\n  echo foo\n}\nkeep() {\n  echo keep\n}\n';
+    for (const dynamicCode of [
+      'eval "foo() { echo foo; }"',
+      'eval "$(cat defs.txt)"',
+      '"eval" "foo() { echo foo; }"',
+      "'eval' \"foo() { echo foo; }\"",
+      String.raw`\eval "foo() { echo foo; }"`,
+      'builtin eval "foo() { :; }"',
+      'functions[foo]="echo hi"',
+    ]) {
+      const current = `#!/usr/bin/env bash\nkeep() {\n  echo keep\n}\n${dynamicCode}\n`;
+      expect(classify(extension, current, { beforeSource, name: 'foo' }).result.missing[0].status).toBe('unknown');
+    }
+
+    for (const staticImport of ['source ./lib.sh', '. ./lib.sh']) {
+      const current = `#!/usr/bin/env bash\n${staticImport}\nkeep() {\n  echo keep\n}\n`;
+      expect(classify(extension, current, { beforeSource, name: 'foo' }).result.missing[0].status).toBe('deleted');
+    }
+  });
+
+  it('keeps remaining grammarless script languages (.ps1) unsupported and blocking on missing symbols', () => {
+    const path = 'scripts/deploy.ps1';
+    const before = parser.analyzeFileStrict(path, 'function run { Write-Output 1 }\n');
+    const after = parser.analyzeFileStrict(path, 'function keep { Write-Output 2 }\n');
+    expect(before.status).toBe('unsupported');
+    expect(after.status).toBe('unsupported');
+    const previous = { filePath: path, nodes: [{ id: `function:${path}:run`, name: 'run', type: 'function', filePath: path }], edges: [] };
+    expect(compareFileSymbols(previous, { filePath: path, nodes: [], edges: [] }, before, after).missing[0].status).toBe('unknown');
+  });
+
 });

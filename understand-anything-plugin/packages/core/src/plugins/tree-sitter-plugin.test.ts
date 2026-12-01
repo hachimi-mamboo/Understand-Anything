@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { TreeSitterPlugin } from "./tree-sitter-plugin.js";
+import { PluginRegistry } from "./registry.js";
+import { registerAllParsers, ShellParser } from "./parsers/index.js";
+import { builtinLanguageConfigs } from "../languages/index.js";
 
 describe("TreeSitterPlugin", () => {
   let plugin: TreeSitterPlugin;
@@ -404,6 +407,84 @@ export class Greeter {
       expect(plugin.analyzeFileStrict(filePath, 'class A { keep() { return this["x" + "y"]; } }')
         .symbolEvidence?.effects).toEqual([]);
     });
+
+    it("verifies shell function declarations without false coverage gaps on ordinary statements", async () => {
+      const shellPlugin = new TreeSitterPlugin([
+        {
+          id: "shell",
+          displayName: "Shell Script",
+          extensions: [".sh", ".bash", ".zsh"],
+          treeSitter: {
+            wasmPackage: "tree-sitter-bash",
+            wasmFile: "tree-sitter-bash.wasm",
+          },
+          concepts: ["functions"],
+          filePatterns: { entryPoints: [], barrels: [], tests: [], config: [] },
+        },
+      ]);
+      await shellPlugin.init();
+
+      const script = `#!/usr/bin/env bash
+# top comment
+source ./lib.sh
+VAR=1
+ARR=(one two)
+ARR[0]=zero
+export X=2
+readonly R=3
+declare -a D=(1 2)
+
+foo() {
+  local y=3
+  echo "$VAR $y"
+}
+
+function bar {
+  for i in 1 2; do
+    echo "$i"
+  done
+}
+
+function baz() {
+  case "$VAR" in
+    1) echo one ;;
+  esac
+}
+
+if [ -n "$X" ]; then
+  cond_fn() {
+    while false; do
+      echo loop
+    done
+  }
+fi
+`;
+      for (const filePath of ["deploy.sh", "deploy.bash", "deploy.zsh"]) {
+        const result = shellPlugin.analyzeFileStrict(filePath, script);
+        expect(result.status).toBe("succeeded");
+        expect(result.language).toBe("shell");
+        expect(result.symbolEvidence?.coverage.gaps).toEqual([]);
+        expect(result.symbolEvidence?.functions).toEqual([
+          { name: "foo", scope: { kind: "file" }, lineRange: [11, 14] },
+          { name: "bar", scope: { kind: "file" }, lineRange: [16, 20] },
+          { name: "baz", scope: { kind: "file" }, lineRange: [22, 26] },
+          { name: "cond_fn", scope: { kind: "file" }, lineRange: [29, 33] },
+        ]);
+      }
+
+      const escaped = shellPlugin.analyzeFileStrict("escaped.sh", String.raw`f\oo() { echo 1; }`);
+      expect(escaped.status).toBe("succeeded");
+      expect(escaped.symbolEvidence?.coverage.gaps).toContainEqual(
+        expect.objectContaining({
+          kind: "callable",
+          scope: { kind: "file" },
+          name: null,
+          reason: "Unresolved declaration name",
+        }),
+      );
+
+      expect(shellPlugin.analyzeFileStrict("broken.sh", "foo() {").status).toBe("failed");
+    });
   });
 
   describe("plugin metadata", () => {
@@ -414,6 +495,32 @@ export class Greeter {
     it("should support typescript and javascript", () => {
       expect(plugin.languages).toContain("typescript");
       expect(plugin.languages).toContain("javascript");
+    });
+
+    it("omits languages whose WASM grammar fails to load on init and preserves ShellParser fallback", async () => {
+      const tsConfig = builtinLanguageConfigs.find((c) => c.id === "typescript")!;
+      const brokenShellConfig = {
+        ...builtinLanguageConfigs.find((c) => c.id === "shell")!,
+        treeSitter: {
+          wasmPackage: "nonexistent-tree-sitter-bash-pkg",
+          wasmFile: "missing.wasm",
+        },
+      };
+      const partialPlugin = new TreeSitterPlugin([tsConfig, brokenShellConfig]);
+      expect(partialPlugin.languages).toEqual(["typescript", "shell"]);
+
+      await partialPlugin.init();
+      expect(partialPlugin.languages).toEqual(["typescript"]);
+
+      const registry = new PluginRegistry();
+      registry.register(partialPlugin);
+      registerAllParsers(registry);
+
+      expect(registry.getPluginForLanguage("typescript")).toBe(partialPlugin);
+      const shellPlugin = registry.getPluginForLanguage("shell");
+      expect(shellPlugin).toBeInstanceOf(ShellParser);
+      expect(registry.getPluginForFile("deploy.sh")).toBe(shellPlugin);
+      expect(registry.analyzeFile("deploy.sh", "foo() {\n  echo hi\n}\n")?.functions.map((f) => f.name)).toEqual(["foo"]);
     });
   });
 });

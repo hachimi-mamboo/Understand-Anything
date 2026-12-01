@@ -257,4 +257,16 @@ describe("registerAllParsers smoke test", () => {
       expect(result).toHaveProperty("exports");
     }
   });
+
+  it("preserves an existing shell plugin when registerAllParsers is called afterward", () => {
+    const registry = new PluginRegistry();
+    const treeSitterLike = createMockPlugin("tree-sitter", ["typescript", "shell"]);
+    registry.register(treeSitterLike);
+    registerAllParsers(registry);
+
+    expect(registry.getPluginForLanguage("shell")).toBe(treeSitterLike);
+    expect(registry.getPluginForFile("script.sh")).toBe(treeSitterLike);
+    expect(registry.getPluginForFile("script.bash")).toBe(treeSitterLike);
+    expect(registry.getPluginForFile("script.zsh")).toBe(treeSitterLike);
+  });
 });

@@ -7,10 +7,12 @@ import type { TreeSitterNode as Node } from "./extractors/types.js";
 const require = createRequire(import.meta.url);
 let language: Language;
 let pythonLanguage: Language;
+let bashLanguage: Language;
 beforeAll(async () => {
   await Parser.init();
   language = await Language.load(require.resolve("tree-sitter-typescript/tree-sitter-typescript.wasm"));
   pythonLanguage = await Language.load(require.resolve("tree-sitter-python/tree-sitter-python.wasm"));
+  bashLanguage = await Language.load(require.resolve("tree-sitter-bash/tree-sitter-bash.wasm"));
 });
 function inspectWith(lang: Language, langId: string, code: string, check: (nodes: Node[], scopes: ReturnType<typeof buildSymbolScopes>) => void) {
   const parser = new Parser(); parser.setLanguage(lang);
@@ -27,6 +29,8 @@ const inspect = (code: string, check: (nodes: Node[], scopes: ReturnType<typeof 
   inspectWith(language, "typescript", code, check);
 const inspectPython = (code: string, check: (nodes: Node[], scopes: ReturnType<typeof buildSymbolScopes>) => void) =>
   inspectWith(pythonLanguage, "python", code, check);
+const inspectBash = (code: string, check: (nodes: Node[], scopes: ReturnType<typeof buildSymbolScopes>) => void) =>
+  inspectWith(bashLanguage, "shell", code, check);
 const owner = (name: string): SymbolScope => ({ kind: "class", name });
 const local = expect.objectContaining({ kind: "local" });
 const unknown = { kind: "unknown" };
@@ -149,6 +153,25 @@ describe("source scope composition", () => {
     inspectPython('class A:\n  pass\nA[k] = 1\nsetattr(A, "run", None)', (nodes, scopes) => {
       const ref = nodes.find(node => node.type === "identifier" && node.text === "A" && node.parent?.type === "argument_list")!;
       expect(scopes.reference(ref, "A")).toEqual(owner("A"));
+    });
+  });
+
+  it("assigns file scope to top-level and control-flow shell functions and local scope to nested functions", () => {
+    inspectBash(`if [ -n "$X" ]; then
+  cond_fn() {
+    echo ok
+  }
+fi
+outer() {
+  inner() {
+    echo nested
+  }
+}`, (nodes, scopes) => {
+      const fns = nodes.filter(node => node.type === "function_definition");
+      expect(fns).toHaveLength(3);
+      expect(scopes.declaration(fns[0])).toEqual({ kind: "file" });
+      expect(scopes.declaration(fns[1])).toEqual({ kind: "file" });
+      expect(scopes.declaration(fns[2])).toEqual(local);
     });
   });
 });

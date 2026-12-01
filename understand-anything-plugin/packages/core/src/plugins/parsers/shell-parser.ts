@@ -9,7 +9,11 @@ export class ShellParser implements AnalyzerPlugin {
   name = "shell-parser";
   // `jenkinsfile` is Groovy-flavored DSL; the function-style syntax is similar
   // enough that this parser at least picks up step blocks.
-  languages = ["shell", "jenkinsfile"];
+  readonly languages: string[];
+
+  constructor(languages: readonly string[] = ["shell", "jenkinsfile"]) {
+    this.languages = [...languages];
+  }
 
   analyzeFile(_filePath: string, content: string): StructuralAnalysis {
     const functions = this.extractFunctions(content);

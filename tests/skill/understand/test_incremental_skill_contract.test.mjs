@@ -59,4 +59,17 @@ describe('incremental execution contract', () => {
     expect(analyzer).toContain('check the complete `previousSymbols` checklist');
     expect(analyzer).toContain('explicitly report an error with its ID/name');
   });
+
+  it('routes shell scripts through tree-sitter and avoids synthesizing unowned function nodes for grammarless scripts', () => {
+    expect(analyzer).toContain('.sh');
+    expect(analyzer).toContain('.bash');
+    expect(analyzer).toContain('.zsh');
+    expect(analyzer).toContain('handled by tree-sitter');
+    expect(analyzer).toContain('.ps1');
+    expect(analyzer).toContain('.bat');
+    expect(analyzer).toContain('.cmd');
+    expect(analyzer).toContain('file-level');
+    expect(analyzer).not.toContain('match top-level `function NAME { ... }` blocks');
+    expect(analyzer).not.toContain('match `:LABEL` lines as call targets');
+  });
 });

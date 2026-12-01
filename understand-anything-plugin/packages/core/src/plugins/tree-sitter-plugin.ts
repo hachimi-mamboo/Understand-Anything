@@ -31,9 +31,16 @@ type TreeSitterLanguage = import("web-tree-sitter").Language;
  */
 export class TreeSitterPlugin implements AnalyzerPlugin {
   readonly name = "tree-sitter";
-  readonly languages: string[];
 
+  private _configuredLanguages: string[];
   private configs: LanguageConfig[];
+
+  /** Configured languages before init(), or only successfully loaded grammars after init(). */
+  get languages(): string[] {
+    return this._initialized
+      ? this._configuredLanguages.filter((id) => this._languages.has(id))
+      : [...this._configuredLanguages];
+  }
 
   // Pre-loaded parser constructor and languages (set by init())
   private _ParserClass:
@@ -88,7 +95,7 @@ export class TreeSitterPlugin implements AnalyzerPlugin {
       this._extensionToLang.set(".jsx", "javascript");
     }
 
-    this.languages = langs;
+    this._configuredLanguages = langs;
 
     // Register extractors (default: all builtin extractors)
     if (extractors && extractors.length > 0) {
