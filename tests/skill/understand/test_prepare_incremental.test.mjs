@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { buildFileCategories } from '../../../understand-anything-plugin/skills/understand/prepare-incremental.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '../../..');
@@ -1302,6 +1303,347 @@ describe('prepare-incremental.mjs', { timeout: 30_000 }, () => {
     );
     expect(readFileSync(graphPath, 'utf-8')).toBe(graphBefore);
     expect(readFileSync(metaPath, 'utf-8')).toBe(metaBefore);
+  });
+
+  it('keeps >30-file refactors below 80% as ARCHITECTURE_UPDATE and preserves unchanged files in batch-existing.json', () => {
+    const initialFiles = Object.fromEntries(
+      Array.from({ length: 50 }, (_, i) => [
+        `src/file${String(i).padStart(2, '0')}.ts`,
+        `export function fn${i}() { return ${i}; }\n`,
+      ]),
+    );
+    const { root, baseCommit } = setupRepository(initialFiles);
+    for (let i = 0; i < 35; i++) {
+      writeProjectFile(
+        root,
+        `src/file${String(i).padStart(2, '0')}.ts`,
+        `export function refactoredFn${i}() { return ${i}; }\n`,
+      );
+    }
+    commit(root, 'refactor 35 of 50 source files');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('ARCHITECTURE_UPDATE');
+    expect(plan.rerunArchitecture).toBe(true);
+    expect(plan.rerunTour).toBe(true);
+    expect(plan.filesToReanalyze).toHaveLength(35);
+
+    const retained = JSON.parse(
+      readFileSync(join(root, '.ua', 'intermediate', 'batch-existing.json'), 'utf-8'),
+    );
+    const retainedPaths = retained.nodes.map(node => node.filePath).sort();
+    expect(retainedPaths).toEqual(
+      Array.from({ length: 15 }, (_, i) => `src/file${String(i + 35).padStart(2, '0')}.ts`),
+    );
+  });
+
+  it('keeps doc/config-heavy sweeps with a small code edit out of FULL_UPDATE and keeps docs/config in filesToReanalyze', () => {
+    const initialFiles = {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+      'src/c.ts': 'export const c = 3;\n',
+      'src/d.ts': 'export const d = 4;\n',
+      'config/app.json': '{"v":1}\n',
+      'config/env.yaml': 'env: dev\n',
+      ...Object.fromEntries(
+        Array.from({ length: 8 }, (_, i) => [`docs/page${i}.md`, `# Page ${i}\n\nOld.\n`]),
+      ),
+    };
+    const { root, baseCommit } = setupRepository(initialFiles);
+
+    // 1/4 code files (25%) + 10 modified docs/config + 4 added docs/config = 15 structural changes (>10, >100% of 14 files)
+    writeProjectFile(root, 'src/a.ts', 'export const renamedA = 1;\n');
+    writeProjectFile(root, 'config/app.json', '{"v":2}\n');
+    writeProjectFile(root, 'config/env.yaml', 'env: prod\n');
+    for (let i = 0; i < 8; i++) {
+      writeProjectFile(root, `docs/page${i}.md`, `# Page ${i}\n\nUpdated.\n`);
+    }
+    for (let i = 0; i < 4; i++) {
+      writeProjectFile(root, `docs/extra${i}.md`, `# Extra ${i}\n`);
+    }
+    commit(root, 'docs and config sweep with one code edit');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('ARCHITECTURE_UPDATE');
+    expect(plan.rerunArchitecture).toBe(true);
+    expect(plan.rerunTour).toBe(true);
+    expect(plan.filesToReanalyze).toContain('src/a.ts');
+    expect(plan.filesToReanalyze).toContain('config/app.json');
+    expect(plan.filesToReanalyze).toContain('config/env.yaml');
+    expect(plan.filesToReanalyze).toContain('docs/page0.md');
+    expect(plan.filesToReanalyze).toContain('docs/extra3.md');
+    expect(plan.filesToReanalyze).toHaveLength(15);
+
+    const retained = JSON.parse(
+      readFileSync(join(root, '.ua', 'intermediate', 'batch-existing.json'), 'utf-8'),
+    );
+    expect(retained.nodes.map(node => node.filePath).sort()).toEqual([
+      'src/b.ts',
+      'src/c.ts',
+      'src/d.ts',
+    ]);
+  });
+
+  it('keeps smaller doc/config sweeps with a code edit as PARTIAL_UPDATE while analyzing all changed docs/configs', () => {
+    const initialFiles = {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+      'src/c.ts': 'export const c = 3;\n',
+      'src/d.ts': 'export const d = 4;\n',
+      'config/app.json': '{"v":1}\n',
+      'docs/d0.md': '# 0\n',
+      'docs/d1.md': '# 1\n',
+      'docs/d2.md': '# 2\n',
+      'docs/d3.md': '# 3\n',
+    };
+    const { root, baseCommit } = setupRepository(initialFiles);
+
+    // 6 of 9 total files (66.7%) changed in same dirs, only 1/4 code files (25%) and <=10 structural -> PARTIAL_UPDATE
+    writeProjectFile(root, 'src/a.ts', 'export const renamedA = 1;\n');
+    writeProjectFile(root, 'config/app.json', '{"v":2}\n');
+    for (let i = 0; i < 4; i++) {
+      writeProjectFile(root, `docs/d${i}.md`, `# ${i}\n\nEdited.\n`);
+    }
+    commit(root, 'local docs/config sweep plus one code edit');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('PARTIAL_UPDATE');
+    expect(plan.rerunArchitecture).toBe(false);
+    expect(plan.rerunTour).toBe(false);
+    expect(plan.filesToReanalyze).toEqual([
+      'config/app.json',
+      'docs/d0.md',
+      'docs/d1.md',
+      'docs/d2.md',
+      'docs/d3.md',
+      'src/a.ts',
+    ]);
+  });
+
+  it('keeps deleted docs/config from inflating code/script FULL_UPDATE ratio even when baselineScan lacks fileCategory', () => {
+    const initialFiles = {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+      'src/c.ts': 'export const c = 3;\n',
+      'custom-doc': 'Extensionless doc node\n',
+      'custom-cfg': 'Extensionless config node\n',
+      'custom-svc': 'Extensionless infra service node\n',
+      'custom-pipe': 'Extensionless infra pipeline node\n',
+      'custom-res': 'Extensionless infra resource node\n',
+      'custom-table': 'Extensionless data table node\n',
+      'custom-schema': 'Extensionless data schema node\n',
+      'custom-endpoint': 'Extensionless data endpoint node\n',
+      'styles/app.css': 'body { color: black; }\n',
+      'docs/guide.md': '# Guide\n',
+      'docs/notes.txt': 'notes\n',
+      'docs/ref.rst': 'Ref\n===\n',
+      'config/settings.json': '{"a":1}\n',
+      'config/deploy.yaml': 'mode: test\n',
+      'config/app.toml': 'name = "app"\n',
+      '.env.example': 'KEY=val\n',
+    };
+    const { root, baseCommit } = setupRepository(initialFiles);
+
+    // Simulate an incomplete/legacy baselineScan lacking fileCategory and even
+    // missing entries, while baselineGraph has typed non-code nodes + generic file nodes.
+    const scanPath = join(root, '.ua', 'intermediate', 'scan-result.json');
+    const scan = JSON.parse(readFileSync(scanPath, 'utf-8'));
+    scan.files = scan.files
+      .filter(file => !['docs/notes.txt', 'docs/ref.rst', '.env.example'].includes(file.path))
+      .map(({ fileCategory: _dropped, ...rest }) => rest);
+    writeFileSync(scanPath, JSON.stringify(scan), 'utf-8');
+
+    const graphPath = join(root, '.ua', 'knowledge-graph.json');
+    const graph = JSON.parse(readFileSync(graphPath, 'utf-8'));
+    const nodeTypeOverride = {
+      'custom-doc': 'document',
+      'custom-cfg': 'config',
+      'custom-svc': 'service',
+      'custom-pipe': 'pipeline',
+      'custom-res': 'resource',
+      'custom-table': 'table',
+      'custom-schema': 'schema',
+      'custom-endpoint': 'endpoint',
+    };
+    graph.nodes = graph.nodes
+      .filter(node => !['docs/notes.txt', 'docs/ref.rst', '.env.example'].includes(node.filePath))
+      .map(node => {
+        const mappedType = nodeTypeOverride[node.filePath];
+        return mappedType
+          ? { ...node, id: `${mappedType}:${node.filePath}`, type: mappedType }
+          : node;
+      });
+    writeFileSync(graphPath, JSON.stringify(graph), 'utf-8');
+
+    const toDelete = [
+      'custom-doc',
+      'custom-cfg',
+      'custom-svc',
+      'custom-pipe',
+      'custom-res',
+      'custom-table',
+      'custom-schema',
+      'custom-endpoint',
+      'styles/app.css',
+      'docs/guide.md',
+      'docs/notes.txt',
+      'docs/ref.rst',
+      'config/settings.json',
+      'config/deploy.yaml',
+      'config/app.toml',
+      '.env.example',
+    ];
+    for (const rel of toDelete) unlinkSync(join(root, rel));
+    writeProjectFile(root, 'src/a.ts', 'export const renamedA = 1;\n');
+    commit(root, 'delete docs/configs and modify one code file');
+
+    // 17 out of 19 total files changed/deleted (89.5%), but only 1/3 code/script files (33%).
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('ARCHITECTURE_UPDATE');
+    expect(plan.filesToReanalyze).toEqual(['src/a.ts']);
+    expect(plan.deletedFiles).toEqual([...toDelete].sort());
+
+    // Retrying prepare after scan-result.json was overwritten preserves the exact same classification.
+    const retried = prepare(root, baseCommit);
+    expect(retried.plan.action).toBe('ARCHITECTURE_UPDATE');
+    expect(retried.plan.deletedFiles).toEqual([...toDelete].sort());
+
+    const retained = JSON.parse(
+      readFileSync(join(root, '.ua', 'intermediate', 'batch-existing.json'), 'utf-8'),
+    );
+    expect(retained.nodes.map(node => node.filePath).sort()).toEqual(['src/b.ts', 'src/c.ts']);
+  });
+
+  it('escalates deleted code/script files above 80% turnover to FULL_UPDATE despite untouched docs', () => {
+    const initialFiles = {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+      'src/c.ts': 'export const c = 3;\n',
+      'scripts/build.sh': '#!/usr/bin/env bash\necho build\n',
+      'scripts/setup.ps1': 'Write-Output "setup"\n',
+      'scripts/clean.bat': '@echo off\n',
+      ...Object.fromEntries(
+        Array.from({ length: 12 }, (_, i) => [`docs/doc${i}.md`, `# Doc ${i}\n`]),
+      ),
+    };
+    const { root, baseCommit } = setupRepository(initialFiles);
+
+    // Strip baselineScan fileCategory to also exercise node/fallback script detection on deletions.
+    const scanPath = join(root, '.ua', 'intermediate', 'scan-result.json');
+    const scan = JSON.parse(readFileSync(scanPath, 'utf-8'));
+    scan.files = scan.files.map(({ fileCategory: _dropped, ...rest }) => rest);
+    writeFileSync(scanPath, JSON.stringify(scan), 'utf-8');
+
+    // Delete 5 of 6 code/script files (83.3% > 80%), while all 12 docs stay untouched (5/18 = 27.8% overall).
+    for (const rel of [
+      'src/a.ts',
+      'src/b.ts',
+      'scripts/build.sh',
+      'scripts/setup.ps1',
+      'scripts/clean.bat',
+    ]) {
+      unlinkSync(join(root, rel));
+    }
+    commit(root, 'delete >80% of code and script files');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('FULL_UPDATE');
+    expect(plan.rerunArchitecture).toBe(true);
+    expect(plan.rerunTour).toBe(true);
+    expect(existsSync(join(root, '.ua', 'intermediate', 'batch-existing.json'))).toBe(false);
+  });
+
+  it('keeps 10 untouched baseline code files with 9 new files as PARTIAL_UPDATE and 15 new files as ARCHITECTURE_UPDATE preserving batch-existing', () => {
+    const initialFiles = Object.fromEntries(
+      Array.from({ length: 10 }, (_, i) => [`src/base${i}.ts`, `export const base${i} = ${i};\n`]),
+    );
+    const { root, baseCommit } = setupRepository(initialFiles);
+
+    for (let i = 0; i < 9; i++) {
+      writeProjectFile(root, `src/added${i}.ts`, `export const added${i} = ${i};\n`);
+    }
+    commit(root, 'add 9 new code files in src');
+
+    const with9 = prepare(root, baseCommit);
+    expect(with9.plan.action).toBe('PARTIAL_UPDATE');
+    expect(with9.plan.filesToReanalyze).toEqual(
+      Array.from({ length: 9 }, (_, i) => `src/added${i}.ts`).sort(),
+    );
+    const retained9 = JSON.parse(
+      readFileSync(join(root, '.ua', 'intermediate', 'batch-existing.json'), 'utf-8'),
+    );
+    expect(retained9.nodes.map(node => node.filePath).sort()).toEqual(
+      Object.keys(initialFiles).sort(),
+    );
+
+    for (let i = 9; i < 15; i++) {
+      writeProjectFile(root, `src/added${i}.ts`, `export const added${i} = ${i};\n`);
+    }
+    commit(root, 'add 6 more new code files in src (15 total)');
+
+    const with15 = prepare(root, baseCommit);
+    expect(with15.plan.action).toBe('ARCHITECTURE_UPDATE');
+    expect(with15.plan.filesToReanalyze).toEqual(
+      Array.from({ length: 15 }, (_, i) => `src/added${i}.ts`).sort(),
+    );
+    const retained15 = JSON.parse(
+      readFileSync(join(root, '.ua', 'intermediate', 'batch-existing.json'), 'utf-8'),
+    );
+    expect(retained15.nodes.map(node => node.filePath).sort()).toEqual(
+      Object.keys(initialFiles).sort(),
+    );
+  });
+
+  it('classifies a deleted code file carrying both file: and endpoint: sub-nodes as code when baselineScan is stripped', () => {
+    const categories = buildFileCategories({
+      currentScan: { files: [] },
+      baselineScan: { files: [] },
+      baselineGraph: {
+        nodes: [
+          { id: 'endpoint:src/routes.ts:GET-/users', type: 'endpoint', filePath: 'src/routes.ts' },
+          { id: 'file:src/routes.ts', type: 'file', filePath: 'src/routes.ts' },
+        ],
+        edges: [],
+      },
+      oldInventory: ['src/routes.ts'],
+      currentInventory: [],
+    });
+    expect(categories.get('src/routes.ts')).toBe('code');
+
+    // End-to-end: 5 baseline code files (one carrying endpoint: + file:), delete the 4 others = 4/5 (80%, not >80%).
+    const { root, baseCommit } = setupRepository({
+      'src/routes.ts': 'export function getUsers() { return []; }\n',
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\n',
+      'src/c.ts': 'export const c = 3;\n',
+      'src/d.ts': 'export const d = 4;\n',
+    });
+
+    const scanPath = join(root, '.ua', 'intermediate', 'scan-result.json');
+    const scan = JSON.parse(readFileSync(scanPath, 'utf-8'));
+    scan.files = scan.files.map(({ fileCategory: _dropped, ...rest }) => rest);
+    writeFileSync(scanPath, JSON.stringify(scan), 'utf-8');
+
+    const graphPath = join(root, '.ua', 'knowledge-graph.json');
+    const graph = JSON.parse(readFileSync(graphPath, 'utf-8'));
+    graph.nodes.unshift({
+      id: 'endpoint:src/routes.ts:GET-/users',
+      type: 'endpoint',
+      name: 'GET /users',
+      filePath: 'src/routes.ts',
+      summary: 'users endpoint',
+      tags: ['api'],
+      complexity: 'simple',
+    });
+    writeFileSync(graphPath, JSON.stringify(graph), 'utf-8');
+
+    for (const rel of ['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts']) {
+      unlinkSync(join(root, rel));
+    }
+    commit(root, 'delete 4 of 5 code files while keeping routes.ts');
+
+    const { plan } = prepare(root, baseCommit);
+    expect(plan.action).toBe('PARTIAL_UPDATE');
   });
 });
 

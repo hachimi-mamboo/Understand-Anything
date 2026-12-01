@@ -1,6 +1,12 @@
 import { dirname } from "node:path";
 import type { ChangeAnalysis } from "./fingerprint.js";
 
+export type FileCategoryMap = ReadonlyMap<string, string> | Record<string, string>;
+
+export interface ClassifyUpdateOptions {
+  fileCategories?: FileCategoryMap;
+}
+
 export interface UpdateDecision {
   action: "SKIP" | "PARTIAL_UPDATE" | "ARCHITECTURE_UPDATE" | "FULL_UPDATE";
   filesToReanalyze: string[];
@@ -9,23 +15,48 @@ export interface UpdateDecision {
   reason: string;
 }
 
+const CODE_OR_SCRIPT_CATEGORIES = new Set(["code", "script"]);
+
+function lookupFileCategory(filePath: string, fileCategories: FileCategoryMap): string | undefined {
+  if (typeof (fileCategories as ReadonlyMap<string, string>).get === "function") {
+    return (fileCategories as ReadonlyMap<string, string>).get(filePath);
+  }
+  const record = fileCategories as Record<string, string>;
+  return Object.hasOwn(record, filePath) ? record[filePath] : undefined;
+}
+
+function isCodeOrScript(filePath: string, fileCategories: FileCategoryMap): boolean {
+  const category = lookupFileCategory(filePath, fileCategories) ?? "code";
+  return CODE_OR_SCRIPT_CATEGORIES.has(category);
+}
+
+function countCodeOrScript(paths: readonly string[], fileCategories: FileCategoryMap): number {
+  let count = 0;
+  for (const filePath of paths) {
+    if (isCodeOrScript(filePath, fileCategories)) count++;
+  }
+  return count;
+}
+
 /**
  * Classify the type of graph update needed based on structural change analysis.
  *
  * Decision matrix:
  * - SKIP: all files NONE or COSMETIC only
- * - PARTIAL_UPDATE: some STRUCTURAL, same directories
- * - ARCHITECTURE_UPDATE: new/deleted directories or >10 structural files
- * - FULL_UPDATE: >30 structural files or >50% of total files changed structurally
+ * - PARTIAL_UPDATE: some STRUCTURAL, same directories, <=10 structural files
+ * - ARCHITECTURE_UPDATE: new/deleted directories or >10 structural files (up to 80% baseline invalidation)
+ * - FULL_UPDATE: >80% of existing baseline files invalidated by structural edits or deletions (scoped to code/script files when fileCategories is provided; newFiles never count toward baseline turnover)
  */
 export function classifyUpdate(
   analysis: ChangeAnalysis,
   totalFilesInGraph: number,
   previousFiles: string[] = [],
   currentFiles?: string[],
+  options?: ClassifyUpdateOptions,
 ): UpdateDecision {
   const { newFiles, deletedFiles, structurallyChangedFiles, cosmeticOnlyFiles } = analysis;
-  const structuralCount = structurallyChangedFiles.length + newFiles.length + deletedFiles.length;
+  const allStructuralFiles = [...structurallyChangedFiles, ...newFiles, ...deletedFiles];
+  const structuralCount = allStructuralFiles.length;
 
   // No structural changes at all — skip
   if (structuralCount === 0) {
@@ -43,22 +74,37 @@ export function classifyUpdate(
     };
   }
 
-  // Too many structural changes — suggest full rebuild
-  const triggeredByCount = structuralCount > 30;
-  const triggeredByPercentage = totalFilesInGraph > 0 && structuralCount / totalFilesInGraph > 0.5;
-  if (triggeredByCount || triggeredByPercentage) {
-    const thresholdReason =
-      triggeredByCount && triggeredByPercentage
-        ? ">30 files and >50% of project"
-        : triggeredByCount
-          ? ">30 files"
-          : ">50% of project";
+  // Escalate to FULL_UPDATE only when >80% of existing baseline files are
+  // invalidated (modified structurally or deleted), so newFiles cannot exceed
+  // 100% or discard untouched baseline assets (scoped to code/script when
+  // fileCategories metadata is supplied).
+  const invalidatedBaselineFiles = [...structurallyChangedFiles, ...deletedFiles];
+  const fileCategories = options?.fileCategories;
+  if (fileCategories) {
+    const codeScriptInvalidatedCount = countCodeOrScript(invalidatedBaselineFiles, fileCategories);
+    const codeScriptBaselineCount = previousFiles.length > 0
+      ? countCodeOrScript(previousFiles, fileCategories)
+      : totalFilesInGraph;
+    if (
+      codeScriptBaselineCount > 0
+      && codeScriptInvalidatedCount * 5 > codeScriptBaselineCount * 4
+    ) {
+      return {
+        action: "FULL_UPDATE",
+        filesToReanalyze: [...structurallyChangedFiles, ...newFiles],
+        rerunArchitecture: true,
+        rerunTour: true,
+        reason: `${codeScriptInvalidatedCount} of ${codeScriptBaselineCount} existing code/script files have structural changes (>80% of codebase) — full rebuild recommended`,
+      };
+    }
+  } else if (totalFilesInGraph > 0 && invalidatedBaselineFiles.length * 5 > totalFilesInGraph * 4) {
+    const invalidatedCount = invalidatedBaselineFiles.length;
     return {
       action: "FULL_UPDATE",
       filesToReanalyze: [...structurallyChangedFiles, ...newFiles],
       rerunArchitecture: true,
       rerunTour: true,
-      reason: `${structuralCount} files have structural changes (${thresholdReason}) — full rebuild recommended`,
+      reason: `${invalidatedCount} existing files have structural changes (>80% of project) — full rebuild recommended`,
     };
   }
 

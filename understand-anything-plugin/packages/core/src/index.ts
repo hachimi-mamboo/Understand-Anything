@@ -105,6 +105,8 @@ export {
 } from "./fingerprint.js";
 export {
   classifyUpdate,
+  type ClassifyUpdateOptions,
+  type FileCategoryMap,
   type UpdateDecision,
 } from "./change-classifier.js";
 // Non-code parsers

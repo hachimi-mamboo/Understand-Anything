@@ -35,6 +35,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { detectCategory } from './scan-project.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(__dirname, '../..');
@@ -71,6 +72,16 @@ const WHOLE_FILE_TYPES = new Set([
   'schema',
   'resource',
 ]);
+const GRAPH_NODE_CATEGORY_BY_TYPE = Object.freeze({
+  document: 'docs',
+  config: 'config',
+  service: 'infra',
+  pipeline: 'infra',
+  resource: 'infra',
+  table: 'data',
+  schema: 'data',
+  endpoint: 'data',
+});
 
 function comparePaths(a, b) {
   if (a === b) return 0;
@@ -266,6 +277,76 @@ function inventoryFrom(scan, graph, fingerprints) {
       .map(normalizeRelativePath)
       .filter(path => path && !isGeneratedArtifact(path)),
   );
+}
+
+function indexScanCategories(scan) {
+  const categories = new Map();
+  for (const file of scan?.files ?? []) {
+    const path = normalizeRelativePath(file?.path);
+    if (!path) continue;
+    if (typeof file?.fileCategory === 'string' && file.fileCategory.length > 0) {
+      categories.set(path, file.fileCategory);
+    }
+  }
+  return categories;
+}
+
+function indexGraphCategories(graph) {
+  const exactWholeFile = new Map();
+  const hasExactFileNode = new Set();
+  const subFileTyped = new Map();
+
+  for (const node of graph?.nodes ?? []) {
+    const path = normalizeRelativePath(node?.filePath);
+    if (!path || typeof node?.type !== 'string') continue;
+
+    if (node.type === 'file') {
+      if (node.id === `file:${path}`) hasExactFileNode.add(path);
+      continue;
+    }
+
+    const mapped = GRAPH_NODE_CATEGORY_BY_TYPE[node.type];
+    if (!mapped) continue;
+
+    if (WHOLE_FILE_TYPES.has(node.type) && node.id === `${node.type}:${path}`) {
+      exactWholeFile.set(path, mapped);
+    } else if (!subFileTyped.has(path)) {
+      subFileTyped.set(path, mapped);
+    }
+  }
+
+  const categories = new Map();
+  for (const [path, category] of exactWholeFile) categories.set(path, category);
+  for (const path of hasExactFileNode) {
+    if (!categories.has(path)) categories.set(path, detectCategory(path));
+  }
+  for (const [path, category] of subFileTyped) {
+    if (!categories.has(path)) categories.set(path, category);
+  }
+  return categories;
+}
+
+function buildFileCategories({
+  currentScan,
+  baselineScan,
+  baselineGraph,
+  oldInventory,
+  currentInventory,
+}) {
+  const currentCategories = indexScanCategories(currentScan);
+  const baselineScanCategories = indexScanCategories(baselineScan);
+  const baselineGraphCategories = indexGraphCategories(baselineGraph);
+
+  const fileCategories = new Map();
+  for (const filePath of sorted([...oldInventory, ...currentInventory])) {
+    const category =
+      currentCategories.get(filePath)
+      ?? baselineScanCategories.get(filePath)
+      ?? baselineGraphCategories.get(filePath)
+      ?? detectCategory(filePath);
+    fileCategories.set(filePath, category);
+  }
+  return fileCategories;
 }
 
 function contentOnlyFingerprint(filePath) {
@@ -592,11 +673,19 @@ async function main() {
     oldInventory,
     deletedFiles,
   });
+  const fileCategories = buildFileCategories({
+    currentScan,
+    baselineScan,
+    baselineGraph,
+    oldInventory,
+    currentInventory,
+  });
   const decision = classifyUpdate(
     analysis,
     oldInventory.length,
     oldInventory,
     currentInventory,
+    { fileCategories },
   );
 
   const onlyGeneratedArtifacts =
@@ -745,6 +834,7 @@ if (isCliEntry()) {
 }
 
 export {
+  buildFileCategories,
   isGeneratedArtifact,
   isImportResolverConfig,
   normalizeRelativePath,
