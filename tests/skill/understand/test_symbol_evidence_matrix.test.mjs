@@ -360,4 +360,113 @@ describe('scoped symbol evidence contract', () => {
       .result.missing[0].status).toBe('deleted');
   });
 
+  it.each([
+    'd[k] = v',
+    'arr[0] = 1',
+    'd[k] += 1',
+    'd["fn"] = 1',
+    'd["run"] = 1',
+    'handlers[k]()',
+    'callbacks[0]()',
+    '(handlers[k])()',
+  ])('excludes Python container subscript %s from property-assignment and computed-callee wildcards', statement => {
+    expect(classify('py', `${shells.py}def f(d, arr, handlers, callbacks, k, v):\n ${statement}\n`).result.missing[0].status).toBe('deleted');
+    expect(classify('py', `def keep(): pass\ndef f(d, arr, handlers, callbacks, k, v):\n ${statement}\n`, {
+      beforeSource: 'def run(): pass\ndef keep(): pass\n',
+      name: 'run',
+    }).result.missing[0].status).toBe('deleted');
+  });
+
+  it.each([
+    ['scoped __dict__ write blocks same class', 'A.__dict__["run"] = fn', 'A.run', 'unknown'],
+    ['scoped __dict__ write allows other class', 'B.__dict__["run"] = fn', 'A.run', 'deleted'],
+    ['globals() write blocks deletion', 'globals()["run"] = fn', 'run', 'unknown'],
+    ['locals() write blocks deletion', 'def f():\n locals()["run"] = fn', 'run', 'unknown'],
+    ['vars() write blocks deletion', 'vars(A)["run"] = fn', 'A.run', 'unknown'],
+    ['setattr dynamic name blocks deletion', 'setattr(A, "r" + "un", fn)', 'A.run', 'unknown'],
+    ['__setattr__ blocks deletion', 'A.__setattr__("run", fn)', 'A.run', 'unknown'],
+    ['new_class blocks deletion', 'types.new_class("A")', 'A.run', 'unknown'],
+    ['eval blocks deletion', 'eval("def run(): pass")', 'run', 'unknown'],
+    ['exec blocks deletion', 'exec("def run(): pass")', 'run', 'unknown'],
+    ['3-arg type() blocks deletion', 'type("A", (), {"run": fn})', 'A.run', 'unknown'],
+    ['f.__globals__ literal key blocks deletion', 'f.__globals__["helper"] = fn', 'helper', 'unknown'],
+    ['f.__globals__ dynamic key blocks deletion', 'f.__globals__[name] = fn', 'helper', 'unknown'],
+    ['sys._getframe().f_globals blocks deletion', 'sys._getframe().f_globals["helper"] = fn', 'helper', 'unknown'],
+    ['frame.f_locals blocks deletion', 'frame.f_locals[name] = fn', 'helper', 'unknown'],
+    ['fn.__builtins__ blocks deletion', 'fn.__builtins__["helper"] = fn', 'helper', 'unknown'],
+  ])('preserves Python dynamic-namespace guard: %s', (_label, code, targetName, expected) => {
+    const beforeSource = targetName === 'run' || targetName === 'helper'
+      ? `def ${targetName}(): pass\ndef keep(): pass\n`
+      : 'class A:\n def run(self): pass\nclass B:\n def keep(self): pass\n';
+    const current = targetName === 'run' || targetName === 'helper'
+      ? `def keep(): pass\n${code}\n`
+      : `${shells.py}${code}\n`;
+    expect(classify('py', current, { beforeSource, name: targetName }).result.missing[0].status).toBe(expected);
+  });
+
+  it.each(['ts', 'tsx', 'js', 'jsx'])('excludes pure integer literal %s subscripts without weakening dynamic keys', extension => {
+    for (const safe of ['arr[0] = 1;', 'arr[(0)] = 1;', 'arr[0] += 1;', 'handlers[0]();', 'handlers[(0)]();']) {
+      expect(classify(extension, `${shells.ts}${safe}`).result.missing[0].status).toBe('deleted');
+      expect(classify(extension, `function keep() {} ${safe}`, {
+        beforeSource: 'function run() {} function keep() {}',
+        name: 'run',
+      }).result.missing[0].status).toBe('deleted');
+    }
+    for (const guarded of ['obj[k] = fn;', 'handlers[k]();', 'arr[-1] = fn;', 'arr[0.5] = fn;', 'arr[1_0] = fn;', 'Object["define" + "Property"](A.prototype, "run", { value() {} });']) {
+      expect(classify(extension, `${shells.ts}${guarded}`).result.missing[0].status).toBe('unknown');
+    }
+    expect(classify(extension, `${shells.ts}A.prototype[k] = fn;`).result.missing[0].status).toBe('unknown');
+    expect(classify(extension, `${shells.ts}B.prototype[k] = fn;`).result.missing[0].status).toBe('deleted');
+  });
+
+  it('scopes Python instance self attribute writes to the enclosing class while guarding @staticmethod and shadowed self', () => {
+    expect(classify('py', 'def keep(): pass\nclass A:\n def m(self):\n  self.run = 1\n', {
+      beforeSource: 'def run(): pass\ndef keep(): pass\n',
+      name: 'run',
+    }).result.missing[0].status).toBe('deleted');
+    expect(classify('py', 'def keep(): pass\nclass A:\n def m(self: "A"):\n  self.run = 1\n', {
+      beforeSource: 'def run(): pass\ndef keep(): pass\n',
+      name: 'run',
+    }).result.missing[0].status).toBe('deleted');
+    expect(classify('py', 'class A:\n def keep(self): pass\nclass B:\n def m(self):\n  self.run = 1\n')
+      .result.missing[0].status).toBe('deleted');
+    expect(classify('py', `${shells.py}class C:\n def m(self):\n  self.run = 1\n`, {
+      beforeSource: 'class A:\n def run(self): pass\n',
+      name: 'A.run',
+    }).result.missing[0].status).toBe('deleted');
+    expect(classify('py', 'class A:\n def keep(self): pass\n def m(self):\n  self.run = 1\n')
+      .result.missing[0].status).toBe('unknown');
+
+    for (const unowned of [
+      'class A:\n @staticmethod\n def m(self):\n  self.run = 1\n',
+      'class A:\n @pkg.staticmethod\n def m(self):\n  self.run = 1\n',
+      'class A:\n def m(self):\n  self = other\n  self.run = 1\n',
+      'class A:\n def m(self):\n  for self in items:\n   self.run = 1\n',
+      'class A:\n def m(self):\n  with ctx() as self:\n   self.run = 1\n',
+      'class A:\n def m(self):\n  if (self := other):\n   self.run = 1\n',
+      'class A:\n def m(self):\n  def inner():\n   nonlocal self\n   self = other\n  self.run = 1\n',
+      'class A:\n def m(self):\n  def inner():\n   nonlocal self\n   self.run = 1\n',
+      'class A:\n def m(self):\n  def inner(self):\n   self.run = 1\n',
+      'def f(self):\n self.run = 1\n',
+    ]) {
+      expect(classify('py', `def keep(): pass\n${unowned}`, {
+        beforeSource: 'def run(): pass\ndef keep(): pass\n',
+        name: 'run',
+      }).result.missing[0].status).toBe('unknown');
+    }
+
+    for (const decorator of ['@override', '@lru_cache', '@retry()']) {
+      expect(classify('py', `def keep(): pass\nclass A:\n ${decorator}\n def m(self):\n  self.run = 1\n`, {
+        beforeSource: 'def run(): pass\ndef keep(): pass\n',
+        name: 'run',
+      }).result.missing[0].status).toBe('deleted');
+    }
+
+    expect(classify('py', 'def keep(): pass\nclass A:\n def m(self):\n  self[0] = 1\n  self.run = 1\n', {
+      beforeSource: 'def run(): pass\ndef keep(): pass\n',
+      name: 'run',
+    }).result.missing[0].status).toBe('deleted');
+    expect(classify('py', `${shells.py}B[k] = 1\nsetattr(B, "r" + "un", None)\n`).result.missing[0].status).toBe('deleted');
+  });
+
 });

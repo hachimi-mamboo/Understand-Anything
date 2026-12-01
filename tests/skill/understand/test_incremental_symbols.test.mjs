@@ -235,4 +235,48 @@ describe('incremental symbol matching', () => {
       'class A { run() {} run(n: number) {} }', 'class A { keep() {} }');
     expect(result.missing[0].status).toBe('unknown');
   });
+
+  it('confirms Python function and method deletions despite container subscript writes and calls', () => {
+    const filePath = 'src/a.py';
+    const before = parser.analyzeFileStrict(filePath, 'def gone(): pass\nclass A:\n def removed(self): pass\n def keep(self): pass\n');
+    const after = parser.analyzeFileStrict(
+      filePath,
+      'class A:\n def keep(self):\n  d = {}\n  arr = [0]\n  d["fn"] = 1\n  d[k] = 2\n  d[k] += 1\n  arr[0] = 3\n  handlers[k]()\n  callbacks[0]()\n',
+    );
+    expect(before.status).toBe('succeeded');
+    expect(after.status).toBe('succeeded');
+    const previous = {
+      filePath,
+      nodes: [
+        node('gone', { filePath, id: `function:${filePath}:gone` }),
+        node('A.removed', { filePath, id: `function:${filePath}:A.removed` }),
+      ],
+      edges: [],
+    };
+    const result = compareFileSymbols(previous, { filePath, nodes: [], edges: [] }, before, after);
+    expect(result.missing.map(entry => entry.status)).toEqual(['deleted', 'deleted']);
+  });
+
+  it('confirms JS/TS deletions beside integer literal subscripts while blocking dynamic subscripts', () => {
+    const beforeSource = 'function gone() {}\nclass A { removed() {} keep() {} }\n';
+    const safeAfter = 'class A { keep() {} }\narr[0] = 1;\narr[(2)] += 1;\nhandlers[0]();\nhandlers[(1)]();\n';
+    const safeResult = compare([node('gone'), node('A.removed')], [node('A.keep')], beforeSource, safeAfter);
+    expect(safeResult.missing.map(entry => entry.status)).toEqual(['deleted', 'deleted']);
+
+    const afterStringKey = parse('class A { keep() {} }\narr["0"] = 1;\n');
+    expect(afterStringKey.symbolEvidence?.effects).toContainEqual(expect.objectContaining({ name: '0', reason: 'Property assignment' }));
+
+    for (const guarded of ['obj[k] = fn;', 'A.prototype[k] = fn;', 'handlers[k]();']) {
+      const result = compare([node('A.removed')], [node('A.keep')], beforeSource, `class A { keep() {} }\n${guarded}\n`);
+      expect(result.missing[0].status).toBe('unknown');
+    }
+  });
+
+  it('allows deleting an unrelated top-level Python function despite self.foo = 1 in a class method', () => {
+    const filePath = 'src/a.py';
+    const before = parser.analyzeFileStrict(filePath, 'def foo(): pass\nclass A:\n def keep(self): pass\n');
+    const after = parser.analyzeFileStrict(filePath, 'class A:\n def keep(self):\n  self.foo = 1\n');
+    const previous = { filePath, nodes: [node('foo', { filePath, id: `function:${filePath}:foo` })], edges: [] };
+    expect(compareFileSymbols(previous, { filePath, nodes: [], edges: [] }, before, after).missing[0].status).toBe('deleted');
+  });
 });

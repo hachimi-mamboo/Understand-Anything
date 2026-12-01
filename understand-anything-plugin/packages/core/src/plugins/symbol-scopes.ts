@@ -22,6 +22,29 @@ const fixed = (value: SymbolScope): Target => () => value;
 const fileTarget = fixed(FILE_SCOPE);
 const unknownTarget = fixed(UNKNOWN_SCOPE);
 
+/** Return true when a Python function node carries a `@staticmethod` decorator. */
+function isStaticMethodDefinition(node: Node): boolean {
+  if (node.parent?.type !== "decorated_definition") return false;
+  return node.parent.namedChildren.some(child => {
+    if (child.type !== "decorator") return false;
+    const expr = unwrap(child.namedChildren.find(part => part.type !== "comment") ?? null);
+    return expr?.type === "identifier" && expr.text === "staticmethod"
+      || expr?.type === "attribute" && identifier(expr.childForFieldName("attribute")) === "staticmethod";
+  });
+}
+
+/** Extract the plain or typed `self` parameter node when it leads the parameter list. */
+function pythonSelfParam(params: Node[]): Node | null {
+  const first = params[0];
+  if (!first) return null;
+  if (first.type === "identifier" && first.text === "self") return first;
+  if (first.type === "typed_parameter") {
+    const inner = first.namedChildren.find(child => child.type !== "comment");
+    if (inner?.type === "identifier" && inner.text === "self") return inner;
+  }
+  return null;
+}
+
 interface Scope {
   id: number;
   parent: Scope | null;
@@ -49,7 +72,7 @@ export function buildSymbolScopes(root: Node, language: string) {
   const classBinding = (name: string | null, scope: Scope, node: Node): Target =>
     scope.kind === "root" ? fixed(namedScope(name)) : scope.kind === "namespace" ? unknownTarget : local(node);
   const targets = (node: Node | null): Array<string | null> => {
-    if (!node) return [];
+    if (!node || ["subscript", "subscript_expression"].includes(node.type)) return [];
     const name = identifier(node);
     if (name) return [name];
     if (["identifier", "constant", "shorthand_property_identifier_pattern"].includes(node.type)) return [null];
@@ -111,7 +134,21 @@ export function buildSymbolScopes(root: Node, language: string) {
       const receiver = isJS && !METHODS.has(node.type) && node.type !== "arrow_function" ? unknownTarget : enclosing.receiver;
       scope = makeScope(node, enclosing, "function", receiver, true);
       if (["function_expression", "generator_function"].includes(node.type) && nameNode) bind(scope, name, node, unknownTarget);
-      for (const parameter of targets(node.childForFieldName("parameters"))) bind(scope, parameter, node, unknownTarget);
+      const paramsNode = node.childForFieldName("parameters");
+      const pythonMethod = language === "python" && node.type === "function_definition" && enclosing.kind === "class"
+        && !isStaticMethodDefinition(node);
+      const paramNodes = pythonMethod && paramsNode
+        ? paramsNode.namedChildren.filter(part => part.type !== "comment")
+        : [];
+      const selfParam = pythonMethod ? pythonSelfParam(paramNodes) : null;
+      if (selfParam) {
+        bind(scope, "self", selfParam, enclosing.receiver);
+        for (const child of paramNodes.slice(1)) {
+          for (const parameter of targets(child)) bind(scope, parameter, node, unknownTarget);
+        }
+      } else {
+        for (const parameter of targets(paramsNode)) bind(scope, parameter, node, unknownTarget);
+      }
     } else if (isJS && ["statement_block", "class_static_block", "for_statement", "for_in_statement", "catch_clause", "switch_statement", "with_statement"].includes(node.type)) {
       scope = makeScope(node, enclosing, "block", enclosing.receiver, true);
     } else if (["namespace_definition", "namespace_declaration"].includes(node.type)) {
@@ -154,9 +191,28 @@ export function buildSymbolScopes(root: Node, language: string) {
       if (value) valueRegion = { target: assignmentTarget(node.childForFieldName("left"), scope), directValue: unwrap(value)!.id };
     } else if (["assignment", "augmented_assignment"].includes(node.type) && !isJS) {
       for (const target of targets(node.childForFieldName("left"))) bind(scope, target, node, unknownTarget);
+    } else if (language === "python" && node.type === "named_expression") {
+      const walrusTarget = node.childForFieldName("name");
+      if (walrusTarget) bind(scope, identifier(walrusTarget), node, unknownTarget);
     }
     if (node.type === "global_statement") for (const part of node.namedChildren) {
       if (part.type === "identifier") bind(global, identifier(part), node, unknownTarget);
+    }
+    if (language === "python" && node.type === "nonlocal_statement") {
+      for (const part of node.namedChildren) {
+        if (part.type !== "identifier") continue;
+        const nonlocalName = identifier(part);
+        if (nonlocalName === null) {
+          scope.unknownBindings = true;
+          continue;
+        }
+        let parentScope = scope.parent;
+        if (scope.kind === "function") while (parentScope?.kind === "class") parentScope = parentScope.parent;
+        const found = parentScope ? lookup(parentScope, nonlocalName) : undefined;
+        if (found) bind(found.scope, nonlocalName, node, unknownTarget);
+        else if (found === null) scope.unknownBindings = true;
+        bind(scope, nonlocalName, node, unknownTarget);
+      }
     }
     if (isJS && node.type === "import_specifier") {
       bind(scope, identifier(node.childForFieldName("alias") ?? node.childForFieldName("name")), node, unknownTarget);

@@ -34,6 +34,11 @@ export function unwrap(node: Node | null): Node | null {
     && node.namedChildren.length === 1) node = node.namedChildren[0];
   return node;
 }
+/** Return true when `node` unwraps to an unsigned decimal integer literal. */
+export function isIntegerLiteral(node: Node | null | undefined): boolean {
+  const value = unwrap(node ?? null);
+  return Boolean(value && value.type === "number" && /^\d+$/.test(value.text));
+}
 export function classExpression(node: Node): boolean {
   return node.type === "class" && node.childForFieldName("body")?.type === "class_body";
 }

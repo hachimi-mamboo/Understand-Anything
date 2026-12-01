@@ -1,7 +1,7 @@
 import type { StructuralAnalysis } from "../types.js";
 import { COVERAGE_LANGUAGES, declarationGap } from "./symbol-coverage.js";
 import type { TreeSitterNode as Node } from "./extractors/types.js";
-import { classExpression, declarationKey, declarationName, identifier, literal, unescaped, unwrap } from "./symbol-ast.js";
+import { classExpression, declarationKey, declarationName, identifier, isIntegerLiteral, literal, unescaped, unwrap } from "./symbol-ast.js";
 import { buildSymbolScopes, CLASS_NODES, FUNCTION_NODES, FILE_SCOPE, UNKNOWN_SCOPE, namedScope,
   type SymbolScope } from "./symbol-scopes.js";
 
@@ -28,22 +28,9 @@ const EVALUATORS = new Set(["eval", "exec", "Function", "class_eval", "module_ev
   "class_exec", "module_exec", "instance_exec", "send", "public_send", "__send__"]);
 const JS_INSTALLERS = new Set(["defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"]);
 const PY_INSTALLERS = new Set(["setattr", "__setattr__", "new_class"]);
+const PY_DYNAMIC_NAMESPACES = new Set(["__globals__", "f_globals", "f_locals", "__builtins__"]);
 const JS_EVALUATORS = new Set(["eval", "Function"]);
 const PY_EVALUATORS = new Set(["eval", "exec"]);
-
-function member(node: Node | null): { object: Node | null; name: string | null } | null {
-  node = unwrap(node);
-  if (!node) return null;
-  if (["member_expression", "attribute"].includes(node.type)) {
-    return { object: node.childForFieldName("object"), name: identifier(node.childForFieldName("property")
-      ?? node.childForFieldName("attribute")) };
-  }
-  if (["subscript_expression", "subscript"].includes(node.type)) {
-    return { object: node.childForFieldName("object") ?? node.childForFieldName("value"),
-      name: literal(node.childForFieldName("index") ?? node.childForFieldName("subscript")) };
-  }
-  return null;
-}
 
 /** One AST walk emits scoped possibilities, never file-wide text matches. */
 export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis, language: string): SymbolEvidence {
@@ -71,6 +58,22 @@ export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis,
     if (!node) return;
     const pending = [node];
     while (pending.length) { const item = pending.pop()!; handledReferences.add(item.id); pending.push(...item.namedChildren); }
+  };
+  const member = (node: Node | null): { object: Node | null; name: string | null } | null => {
+    node = unwrap(node);
+    if (!node) return null;
+    if (isPython && node.type !== "attribute") return null;
+    if (["member_expression", "attribute"].includes(node.type)) {
+      return { object: node.childForFieldName("object"), name: identifier(node.childForFieldName("property")
+        ?? node.childForFieldName("attribute")) };
+    }
+    if (["subscript_expression", "subscript"].includes(node.type)) {
+      const index = node.childForFieldName("index") ?? node.childForFieldName("subscript");
+      if (isJS && node.type === "subscript_expression" && isIntegerLiteral(index)) return null;
+      return { object: node.childForFieldName("object") ?? node.childForFieldName("value"),
+        name: literal(index) };
+    }
+    return null;
   };
   const targetOwner = (target: Node | null, context: Node): SymbolScope => {
     target = unwrap(target);
@@ -251,6 +254,8 @@ export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis,
         consume(node); add(node, UNKNOWN_SCOPE, null, "Aliased property installer", null);
       } else if (isPython && access?.name === "__dict__") {
         consume(node); add(node, targetOwner(access.object, node), null, "Indirect attribute dictionary", null);
+      } else if (isPython && access?.name && PY_DYNAMIC_NAMESPACES.has(access.name)) {
+        consume(node); add(node, UNKNOWN_SCOPE, null, "Indirect dynamic namespace dictionary", null);
       } else if (node.type === "identifier" && node.parent?.childForFieldName("name")?.id !== node.id
         && (isJS && (JS_INSTALLERS.has(node.text) || node.text === "Reflect" || JS_EVALUATORS.has(node.text))
         || isPython && (PY_INSTALLERS.has(node.text) || ["exec", "eval", "globals", "locals", "vars"].includes(node.text)))) {
