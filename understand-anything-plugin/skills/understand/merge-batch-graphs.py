@@ -1187,6 +1187,13 @@ def main() -> None:
     intermediate_dir = resolve_ua_dir(project_root) / "intermediate"
     plan_path = intermediate_dir / "incremental-plan.json"
     plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.exists() else {}
+    if plan.get("action") == "BLOCKED":
+        print(
+            "Error: incremental-plan.json is BLOCKED by unapproved preflight blockers; "
+            "resolve preflight blockers before merging.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     incremental = plan.get("action") in ("PARTIAL_UPDATE", "ARCHITECTURE_UPDATE")
 
     if not intermediate_dir.is_dir():
@@ -1377,6 +1384,13 @@ def main() -> None:
     plan_path = intermediate_dir / "incremental-plan.json"
     if plan_path.exists():
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        if plan.get("action") == "BLOCKED":
+            print(
+                "Error: incremental-plan.json is BLOCKED by unapproved preflight blockers; "
+                "resolve preflight blockers before merging.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if plan.get("action") in ("PARTIAL_UPDATE", "ARCHITECTURE_UPDATE"):
             candidate_path = intermediate_dir / "incremental-edge-candidates.json"
             candidate_temp = candidate_path.with_name(f"{candidate_path.name}.tmp-{os.getpid()}")

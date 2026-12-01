@@ -41,6 +41,28 @@ export function normalizePath(value) {
   return path.split('/').includes('..') ? null : path;
 }
 
+export const WHOLE_FILE_TYPES = new Set([
+  'file',
+  'config',
+  'document',
+  'service',
+  'pipeline',
+  'schema',
+  'resource',
+]);
+
+export function hasAnalyzedFileCoverage(nodes, filePath) {
+  return nodes.some(node => {
+    const path = normalizePath(node?.filePath);
+    if (path !== filePath || typeof node?.id !== 'string') return false;
+    if (WHOLE_FILE_TYPES.has(node.type)) return node.id === `${node.type}:${filePath}`;
+    if (node.type === 'table' || node.type === 'endpoint') {
+      return node.id.startsWith(`${node.type}:${filePath}:`);
+    }
+    return false;
+  });
+}
+
 export function symbolKind(node) {
   if (node.type === 'class') return 'class';
   if (['function', 'func', 'method'].includes(node.type)) return 'callable';
@@ -158,6 +180,27 @@ function classOwners(node, graph) {
   return graph.nodes.filter(parent => parent.type === 'class' && parents.has(parent.id));
 }
 
+function findCandidateSymbols(node, graph, symbols) {
+  const kind = symbolKind(node);
+  const names = nodeNames(node);
+  let candidates = symbols.filter(symbol => symbol.kind === kind && (
+    names.has(qualifiedName(symbol.name))
+    || (symbol.owner && names.has(qualifiedName(`${symbol.owner}.${symbol.name}`)))
+  ));
+  const qualified = candidates.filter(symbol => symbol.owner
+    && names.has(qualifiedName(`${symbol.owner}.${symbol.name}`)));
+  if (qualified.length) candidates = qualified;
+  const owners = classOwners(node, graph).map(parent => qualifiedName(parent.name));
+  if (owners.length) {
+    candidates = candidates.filter(symbol => symbol.owner !== null && owners.includes(qualifiedName(symbol.owner)));
+  }
+  return candidates;
+}
+
+function matchingHeadCandidates(node, graph, headSource) {
+  return findCandidateSymbols(node, graph, headSource);
+}
+
 function hasPreservedIdentity(node, previous, current, sameRevision = false) {
   const candidate = current.nodes.find(candidate => candidate.id === node.id
     && symbolKind(candidate) === symbolKind(node) && candidate.name === node.name);
@@ -176,17 +219,7 @@ function hasPreservedIdentity(node, previous, current, sameRevision = false) {
 }
 
 function resolveSymbol(node, graph, symbols) {
-  const kind = symbolKind(node);
-  const names = nodeNames(node);
-  let candidates = symbols.filter(symbol => symbol.kind === kind && (
-    names.has(qualifiedName(symbol.name))
-    || (symbol.owner && names.has(qualifiedName(`${symbol.owner}.${symbol.name}`)))
-  ));
-  const qualified = candidates.filter(symbol => symbol.owner
-    && names.has(qualifiedName(`${symbol.owner}.${symbol.name}`)));
-  if (qualified.length) candidates = qualified;
-  const owners = classOwners(node, graph).map(parent => qualifiedName(parent.name));
-  if (owners.length) candidates = candidates.filter(symbol => symbol.owner !== null && owners.includes(qualifiedName(symbol.owner)));
+  let candidates = findCandidateSymbols(node, graph, symbols);
   // Lines locate ownership within one revision only; they are never identity
   // across revisions. Do not use lines to guess among overloads/same-name classes.
   if (candidates.length > 1 && Array.isArray(node.lineRange)) {
@@ -196,6 +229,10 @@ function resolveSymbol(node, graph, symbols) {
   }
   return candidates.length === 1 && candidates[0].owner !== null ? candidates[0] : null;
 }
+
+const REASON_EMPTY_EXTRACTION = 'Empty structural extraction is not proof of deletion';
+const REASON_RECEIVER_FORMATTING = 'Receiver formatting may describe the old identity; type equivalence is not verified';
+const REASON_COMPATIBLE_EVIDENCE = 'Compatible source evidence prevents confirming deletion';
 
 export function compareFileSymbols(previous, current, baseEvidence, headEvidence, sameRevision = false) {
   const oldSymbols = previous.nodes.filter(symbolKind);
@@ -245,10 +282,10 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
       } else if (matches.length > 1) {
         entry.reason = 'Current source has ambiguous same-name symbols';
       } else if (headSource.length === 0) {
-        entry.reason = 'Empty structural extraction is not proof of deletion';
+        entry.reason = REASON_EMPTY_EXTRACTION;
       } else if (headSource.some(symbol => symbol.kind === old.kind && symbol.name === old.name && symbol.owner !== null
         && qualifiedName(symbol.owner).replace(/\s+/g, '') === qualifiedName(old.owner).replace(/\s+/g, ''))) {
-        entry.reason = 'Receiver formatting may describe the old identity; type equivalence is not verified';
+        entry.reason = REASON_RECEIVER_FORMATTING;
       } else if (!evidenceValid) {
         entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
       } else {
@@ -259,7 +296,7 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
         ];
         const reusedIndex = newSymbols.findIndex(candidate => candidate.id === node.id);
         if (uncertain.length) {
-          entry.reason = 'Compatible source evidence prevents confirming deletion';
+          entry.reason = REASON_COMPATIBLE_EVIDENCE;
           entry.evidence = uncertain;
         } else if (reusedIndex >= 0 && (!newMappings[reusedIndex]
           || symbolKey(newMappings[reusedIndex]) !== symbolKey(old))) {
@@ -289,8 +326,144 @@ export function git(root, args) {
   return result.stdout;
 }
 
+const DELETION_BLOCK_REASONS = new Set([
+  REASON_EMPTY_EXTRACTION,
+  REASON_RECEIVER_FORMATTING,
+  REASON_COMPATIBLE_EVIDENCE,
+]);
+
+/**
+ * Deterministic Phase 0 symbol-gate preflight. Runs before Phase 2 LLM work
+ * to surface files guaranteed to fail merge/finalization symbol validation.
+ */
+export async function preflightIncrementalSymbols({
+  projectRoot,
+  baseCommit,
+  headCommit,
+  symbolFiles,
+  parser,
+}) {
+  if (!Array.isArray(symbolFiles) || symbolFiles.length === 0) return [];
+  let activeParser = parser ?? null;
+  let parserInitFailed = false;
+  const ensureParser = async () => {
+    if (activeParser) return activeParser;
+    if (parserInitFailed) return null;
+    try {
+      const core = await getCore();
+      const instance = new core.TreeSitterPlugin(
+        core.builtinLanguageConfigs.filter(config => config.treeSitter),
+      );
+      await instance.init();
+      activeParser = instance;
+      return activeParser;
+    } catch {
+      parserInitFailed = true;
+      return null;
+    }
+  };
+
+  const blockers = [];
+  for (const previous of symbolFiles) {
+    const filePath = normalizePath(previous?.filePath);
+    if (!filePath) continue;
+    const nodes = Array.isArray(previous.nodes) ? previous.nodes : [];
+    const edges = Array.isArray(previous.edges) ? previous.edges : [];
+    const oldSymbols = nodes.filter(symbolKind);
+    if (oldSymbols.length === 0) continue;
+
+    const graph = { filePath, nodes, edges };
+    const active = await ensureParser();
+    const analyzeRevision = commit => {
+      if (!active) return { status: 'failed' };
+      try {
+        const content = git(projectRoot, ['show', `${commit}:./${filePath}`]);
+        return active.analyzeFileStrict(filePath, content);
+      } catch {
+        return { status: 'failed' };
+      }
+    };
+    const baseEvidence = analyzeRevision(baseCommit);
+    const headEvidence = analyzeRevision(headCommit);
+    const parseSucceeded = baseEvidence?.status === 'succeeded'
+      && headEvidence?.status === 'succeeded'
+      && validSupplement(baseEvidence)
+      && validSupplement(headEvidence);
+
+    if (!parseSucceeded) {
+      const hasUnownedCallable = oldSymbols.some(
+        node => symbolKind(node) === 'callable' && classOwners(node, graph).length === 0,
+      );
+      if (hasUnownedCallable) {
+        const reasons = [];
+        if (baseEvidence?.status === 'unsupported' || headEvidence?.status === 'unsupported') {
+          reasons.push('Strict parser does not support this language for unowned callable verification');
+        }
+        if (baseEvidence?.status === 'failed' || headEvidence?.status === 'failed') {
+          reasons.push('Strict source parsing failed for base or head revision');
+        }
+        if (
+          baseEvidence?.status === 'succeeded'
+          && headEvidence?.status === 'succeeded'
+          && (!validSupplement(baseEvidence) || !validSupplement(headEvidence))
+        ) {
+          reasons.push('Strict parser lacks valid scoped symbol evidence; rebuild the core package');
+        }
+        blockers.push({
+          filePath,
+          kind: 'unsupported-or-failed-parse',
+          reasons: [...new Set(reasons)],
+        });
+      }
+      continue;
+    }
+
+    const result = compareFileSymbols(
+      graph,
+      { filePath, nodes: [], edges: [] },
+      baseEvidence,
+      headEvidence,
+    );
+    const headSource = sourceSymbols(headEvidence);
+    const nodeById = new Map(oldSymbols.map(node => [node.id, node]));
+    const blockerReasons = [];
+    let hasBlockedDeletion = false;
+
+    for (const entry of result.missing) {
+      if (entry.status !== 'unknown') continue;
+      const node = nodeById.get(entry.id);
+      if (!node) continue;
+      const isOwned = symbolKind(node) === 'class' || classOwners(node, graph).length > 0;
+      if (isOwned && matchingHeadCandidates(node, graph, headSource).length > 0) {
+        continue;
+      }
+      if (DELETION_BLOCK_REASONS.has(entry.reason)) {
+        hasBlockedDeletion = true;
+      }
+      blockerReasons.push(`${entry.name}: ${entry.reason}`);
+      if (Array.isArray(entry.evidence)) {
+        for (const item of entry.evidence) {
+          if (item?.reason) blockerReasons.push(item.reason);
+        }
+      }
+    }
+
+    if (blockerReasons.length > 0) {
+      blockers.push({
+        filePath,
+        kind: hasBlockedDeletion ? 'blocked-deletion' : 'unmappable-or-ambiguous-baseline',
+        reasons: [...new Set(blockerReasons)],
+      });
+    }
+  }
+  return blockers;
+}
+
 export function loadSymbolContext(projectRoot, intermediateDir) {
   const plan = readJson(join(intermediateDir, 'incremental-plan.json'));
+  if (plan?.action === 'BLOCKED') {
+    throw new Error('Incremental plan is BLOCKED by unapproved preflight blockers; baseline not advanced');
+  }
   const baseline = readJson(join(intermediateDir, 'incremental-symbol-baseline.json'));
   if (baseline.version !== 1 || baseline.baseCommit !== plan.baseCommit || baseline.headCommit !== plan.headCommit
     || !Array.isArray(baseline.files)) throw new Error('Symbol baseline does not match the incremental plan');
@@ -311,30 +484,132 @@ export function loadSymbolContext(projectRoot, intermediateDir) {
   return { plan, baseline };
 }
 
+function resolveUnverifiedReplacements(plan, report) {
+  const unverifiedSet = new Set();
+  const ur = plan.unverifiedReplacements;
+  if (ur !== undefined) {
+    if (!ur || typeof ur !== 'object' || Array.isArray(ur)) {
+      report.errors.push('Invalid plan.unverifiedReplacements: expected plain object');
+    } else {
+      let valid = true;
+      if (ur.baseCommit !== plan.baseCommit || ur.headCommit !== plan.headCommit) {
+        report.errors.push('plan.unverifiedReplacements commits do not match incremental plan');
+        valid = false;
+      }
+      if (!Array.isArray(ur.files)) {
+        report.errors.push('Invalid plan.unverifiedReplacements.files: expected array');
+      } else if (ur.files.length > 0) {
+        if (!Array.isArray(plan.preflightBlockers)) {
+          report.errors.push('plan.unverifiedReplacements requires plan.preflightBlockers array');
+        } else {
+          const reanalyzeSet = new Set(plan.filesToReanalyze);
+          const blockerSet = new Set(
+            plan.preflightBlockers.map(blocker => normalizePath(blocker?.filePath)).filter(Boolean),
+          );
+          const seen = new Set();
+          for (const rawPath of ur.files) {
+            const normalized = normalizePath(rawPath);
+            if (!normalized || normalized.endsWith('/')) {
+              report.errors.push(`Invalid path in plan.unverifiedReplacements.files: ${JSON.stringify(rawPath)}`);
+              valid = false;
+              continue;
+            }
+            if (seen.has(normalized)) {
+              report.errors.push(`Duplicate path in plan.unverifiedReplacements.files: ${normalized}`);
+              valid = false;
+              continue;
+            }
+            seen.add(normalized);
+            if (!reanalyzeSet.has(normalized)) {
+              report.errors.push(`Unverified replacement path is not in filesToReanalyze: ${normalized}`);
+              valid = false;
+            }
+            if (!blockerSet.has(normalized)) {
+              report.errors.push(`Unverified replacement path is not in preflightBlockers: ${normalized}`);
+              valid = false;
+            }
+          }
+          if (valid) {
+            for (const path of seen) unverifiedSet.add(path);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(plan.preflightBlockers)) {
+    const unapprovedBlockers = [];
+    for (const blocker of plan.preflightBlockers) {
+      const normalized = normalizePath(blocker?.filePath);
+      if (!normalized) {
+        report.errors.push(`Invalid blocker path in plan.preflightBlockers: ${JSON.stringify(blocker?.filePath)}`);
+      } else if (!unverifiedSet.has(normalized)) {
+        unapprovedBlockers.push(normalized);
+      }
+    }
+    if (unapprovedBlockers.length > 0) {
+      report.errors.push(
+        `Unapproved preflight blocker(s) in incremental plan: ${[...new Set(unapprovedBlockers)].sort().join(', ')}`,
+      );
+    }
+  }
+  return unverifiedSet;
+}
+
 export async function validateIncrementalSymbols(projectRoot, { graph, intermediateDir } = {}) {
   const core = await getCore();
   intermediateDir ??= join(core.resolveUaDir(projectRoot), 'intermediate');
   const reportPath = join(intermediateDir, 'incremental-symbol-report.json');
-  const report = { version: 1, ok: false, files: [], unresolvedFiles: [], errors: [] };
+  const report = {
+    version: 1,
+    ok: false,
+    files: [],
+    unresolvedFiles: [],
+    unverifiedReplacedFiles: [],
+    errors: [],
+  };
   const graphFromDisk = graph === undefined;
   try {
     const { plan, baseline } = loadSymbolContext(projectRoot, intermediateDir);
     report.baseCommit = plan.baseCommit;
     report.headCommit = plan.headCommit;
-    graph ??= readJson(join(intermediateDir, 'assembled-graph.json'));
-    if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) throw new Error('Invalid assembled graph');
-    report.graphHash = createHash('sha256').update(JSON.stringify(graph)).digest('hex');
+    const unverifiedSet = resolveUnverifiedReplacements(plan, report);
     let parser;
-    const evidenceByPath = new Map();
-    const parseHead = async path => {
-      if (evidenceByPath.get(path)?.head) return evidenceByPath.get(path).head;
+    const ensureParser = async () => {
       if (!parser) {
         parser = new core.TreeSitterPlugin(core.builtinLanguageConfigs.filter(config => config.treeSitter));
         await parser.init();
       }
+      return parser;
+    };
+    if (unverifiedSet.size > 0) {
+      const activeParser = await ensureParser();
+      const verifiedBlockers = await preflightIncrementalSymbols({
+        projectRoot,
+        baseCommit: plan.baseCommit,
+        headCommit: plan.headCommit,
+        symbolFiles: baseline.files.filter(file => unverifiedSet.has(file.filePath)),
+        parser: activeParser,
+      });
+      const verifiedBlockerSet = new Set(verifiedBlockers.map(blocker => blocker.filePath));
+      const forgedPaths = [...unverifiedSet].filter(filePath => !verifiedBlockerSet.has(filePath)).sort();
+      for (const filePath of forgedPaths) {
+        unverifiedSet.delete(filePath);
+        report.errors.push(
+          `Unverified replacement path is not a deterministic preflight blocker: ${filePath}`,
+        );
+      }
+    }
+    report.unverifiedReplacedFiles = [...unverifiedSet].sort();
+    graph ??= readJson(join(intermediateDir, 'assembled-graph.json'));
+    if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) throw new Error('Invalid assembled graph');
+    report.graphHash = createHash('sha256').update(JSON.stringify(graph)).digest('hex');
+    const evidenceByPath = new Map();
+    const parseHead = async path => {
+      if (evidenceByPath.get(path)?.head) return evidenceByPath.get(path).head;
+      const activeParser = await ensureParser();
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
-      const evidence = { head: parser.analyzeFileStrict(path, headContent) };
+      const evidence = { head: activeParser.analyzeFileStrict(path, headContent) };
       evidenceByPath.set(path, evidence);
       return evidence.head;
     };
@@ -354,6 +629,10 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
     };
     for (const previous of baseline.files) {
       const current = fileGraph(previous.filePath);
+      const isUnverifiedReplaced = unverifiedSet.has(previous.filePath);
+      if (isUnverifiedReplaced && !hasAnalyzedFileCoverage(current.nodes, previous.filePath)) {
+        report.errors.push(`${previous.filePath}: missing whole-file node coverage for unverified replacement`);
+      }
       let baseEvidence;
       let headEvidence;
       if (previous.nodes.some(node => symbolKind(node) && !hasPreservedIdentity(node, previous, current))) {
@@ -364,12 +643,21 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
         } catch (error) {
           baseEvidence = { status: 'failed' };
           headEvidence = { status: 'failed' };
-          report.errors.push(`${previous.filePath}: ${error.message}`);
+          if (!isUnverifiedReplaced) {
+            report.errors.push(`${previous.filePath}: ${error.message}`);
+          }
         }
       }
       const result = compareFileSymbols(previous, current, baseEvidence, headEvidence);
+      if (isUnverifiedReplaced) {
+        for (const node of result.missing) {
+          if (node.status === 'unknown') node.status = 'unverified-replaced';
+        }
+      }
       report.files.push(result);
-      if (result.missing.some(node => node.status !== 'deleted')) report.unresolvedFiles.push(previous.filePath);
+      if (result.missing.some(node => node.status !== 'deleted' && node.status !== 'unverified-replaced')) {
+        report.unresolvedFiles.push(previous.filePath);
+      }
     }
     report.ok = report.errors.length === 0 && report.unresolvedFiles.length === 0;
     if (report.ok) {
@@ -468,6 +756,9 @@ export function formatSymbolReport(report) {
   for (const file of report.files) {
     lines.push(`  ${JSON.stringify(file.filePath)}: nodes ${file.beforeCount} -> ${file.afterCount}; symbols ${file.beforeSymbolCount} -> ${file.afterSymbolCount}`);
     for (const node of file.missing) lines.push(`    ${node.status}: ${JSON.stringify(node.id)} (${JSON.stringify(node.name)}) — ${node.reason}`);
+  }
+  if (report.unverifiedReplacedFiles?.length) {
+    lines.push(`  Explicit unverified replacements allowed: ${report.unverifiedReplacedFiles.map(file => JSON.stringify(file)).join(', ')}`);
   }
   lines.push(...report.errors.map(error => `  Error: ${error}`));
   if (report.reconciledCurrentEdges) lines.push(`  Reconciled ${report.reconciledCurrentEdges} current edge(s)`);

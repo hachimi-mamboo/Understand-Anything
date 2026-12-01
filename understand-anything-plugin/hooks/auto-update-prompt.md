@@ -24,10 +24,11 @@ Incrementally update the knowledge graph after a commit. Do not ask the user for
    ```
 
    The helper is authoritative for `git diff --name-status -z`, renames, spaces, POSIX normalization, the current scan/ignore rules, structural fingerprints, generated artifacts, and selective import-map refresh. Do not recreate or post-filter its decisions.
-6. Read `$UA_DIR/intermediate/incremental-plan.json`.
+6. If `prepare-incremental.mjs` exits with exit code `3` (or `incremental-plan.json` has `action: "BLOCKED"`), report `preflightBlockers` (each blocked `filePath`, `kind`, and `reasons`) and **STOP** immediately without advancing metadata or baselines — never pass `--allow-unverified-files` and never escalate or fall back to `--full` in a hook-triggered run. Otherwise read `$UA_DIR/intermediate/incremental-plan.json`:
 
    | Action | Required behavior |
    |---|---|
+   | `BLOCKED` | Report `preflightBlockers` and **STOP** without advancing metadata or baselines; never pass `--allow-unverified-files` or `--full`. |
    | `SKIP` | Run the finalizer below. It advances scan/fingerprint/meta for safe cosmetic or irrelevant changes and intentionally advances nothing for generated-only commits. Report zero tokens spent and **STOP**. |
    | `PARTIAL_UPDATE` | Continue with targeted analysis. |
    | `ARCHITECTURE_UPDATE` | Continue with targeted analysis, then rerun architecture and tour. |

@@ -72,4 +72,31 @@ describe('incremental execution contract', () => {
     expect(analyzer).not.toContain('match top-level `function NAME { ... }` blocks');
     expect(analyzer).not.toContain('match `:LABEL` lines as call targets');
   });
+
+  it('requires pausing at Phase 0 exit code 3 for explicit user confirmation without silent override or fallback', () => {
+    expect(skill).toContain('exit code `3`');
+    expect(skill).toContain('preflightBlockers');
+    expect(skill).toContain('--allow-unverified-files');
+    expect(skill).toContain('--allow-unverified-files=<comma-separated-paths>');
+    expect(skill).toContain('--full');
+    expect(skill).toContain('`action: "BLOCKED"`');
+    expect(skill).toContain('plannedAction');
+    expect(skill).toContain('current-scan.json');
+    expect(skill).toMatch(/still-present/i);
+    expect(skill).toMatch(/before Phase 1\.5\/2/i);
+    expect(skill).toMatch(/defer/i);
+    expect(skill).toMatch(/never.*silently.*--allow-unverified-files|never.*pass `--allow-unverified-files` silently/i);
+    expect(skill).toMatch(/never.*silently.*--full|never.*fall back to `--full`/i);
+  });
+
+  it('requires auto-update hook to stop on exit code 3 or BLOCKED plan without --allow-unverified-files or --full', () => {
+    expect(hook).toContain('exit code `3`');
+    expect(hook).toContain('BLOCKED');
+    expect(hook).toContain('preflightBlockers');
+    expect(hook).toContain('--allow-unverified-files');
+    expect(hook).toContain('--full');
+    expect(hook).toMatch(/never.*--allow-unverified-files/i);
+    expect(hook).toMatch(/never.*--full/i);
+    expect(hook).toMatch(/STOP/);
+  });
 });

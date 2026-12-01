@@ -190,6 +190,26 @@ function prepare(root, baseCommit, extraArgs = []) {
   };
 }
 
+function prepareUnapprovedAfterPreflight(root, baseCommit, expectedBlockedPath) {
+  const preflight = spawnSync(process.execPath, [prepareScript, root, baseCommit], {
+    cwd: root,
+    encoding: 'utf-8',
+  });
+  expect(preflight.status, preflight.stderr).toBe(3);
+  const intermediate = join(root, '.ua', 'intermediate');
+  const blockedPlan = JSON.parse(readFileSync(join(intermediate, 'incremental-plan.json'), 'utf-8'));
+  expect(blockedPlan.preflightBlockers.map(blocker => blocker.filePath)).toContain(expectedBlockedPath);
+
+  const prepared = prepare(root, baseCommit, ['--allow-unverified-files']);
+  prepared.plan.unverifiedReplacements.files = [];
+  writeFileSync(
+    join(intermediate, 'incremental-plan.json'),
+    JSON.stringify(prepared.plan, null, 2),
+    'utf-8',
+  );
+  return prepared;
+}
+
 function symbolFixture(count = 20, extraFiles = {}) {
   const source = methods => `export class Service {\n${methods.map(name => `  ${name}() { return 1; }`).join('\n')}\n}\n`;
   const names = Array.from({ length: count }, (_, i) => `method${i}`);
@@ -288,7 +308,7 @@ describe('incremental symbol publication gate', { timeout: 30_000 }, () => {
     writeProjectFile(f.root, path, newSource);
     commit(f.root, 'install method dynamically');
     const before = f.persisted();
-    expect(prepare(f.root, f.baseCommit).plan.filesToReanalyze).toContain(path);
+    expect(prepareUnapprovedAfterPreflight(f.root, f.baseCommit, path).plan.filesToReanalyze).toContain(path);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`)], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing[0].status).toBe('unknown');
@@ -306,7 +326,7 @@ describe('incremental symbol publication gate', { timeout: 30_000 }, () => {
     writeProjectFile(f.root, path, 'impl TraitB for B { fn run(&self) {} }\n');
     commit(f.root, 'change trait and receiver');
     const before = f.persisted();
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = prepareUnapprovedAfterPreflight(f.root, f.baseCommit, path);
     expect(plan.filesToReanalyze).toContain(path);
     f.write('batch-1.json', { nodes: [previous.nodes.find(node => node.id === `file:${path}`), method], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
@@ -327,7 +347,7 @@ describe('incremental symbol publication gate', { timeout: 30_000 }, () => {
     writeProjectFile(f.root, 'src/a.ts', source);
     commit(f.root, 'use a computed method name');
     const before = f.persisted();
-    prepare(f.root, f.baseCommit);
+    prepareUnapprovedAfterPreflight(f.root, f.baseCommit, 'src/a.ts');
     f.write('batch-1.json', { nodes: [f.fileNode, f.classNode, f.methodNodes[1]], edges: [] });
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files[0].missing[0]).toMatchObject({
@@ -2118,7 +2138,7 @@ describe('shell script tree-sitter and grammarless script safety', { timeout: 30
     commit(f.root, 'edit powershell script');
     const before = f.persisted();
 
-    const { plan } = prepare(f.root, f.baseCommit);
+    const { plan } = prepareUnapprovedAfterPreflight(f.root, f.baseCommit, path);
     expect(plan.filesToReanalyze).toContain(path);
 
     f.write('batch-1.json', {
@@ -2128,6 +2148,770 @@ describe('shell script tree-sitter and grammarless script safety', { timeout: 30
     expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
     expect(f.read('incremental-symbol-report.json').files.find(file => file.filePath === path).missing[0].status).toBe('unknown');
     expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+  });
+});
+
+describe('Phase 0 symbol preflight and --allow-unverified-files (RC4)', { timeout: 30_000 }, () => {
+  it('exits with code 3 before Phase 2 on deterministic blockers without touching scan, batch, or retry quota', () => {
+    const psPath = 'scripts/setup.ps1';
+    const pyPath = 'src/eval_mod.py';
+    const rsPath = 'src/trait_mod.rs';
+    const ownedPath = 'src/owned.ts';
+    const f = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+      [pyPath]: 'def gone():\n    return 1\ndef keep():\n    return 2\n',
+      [rsPath]: 'impl TraitA for A { fn run(&self) {} }\n',
+      [ownedPath]: 'export class Owned {\n  ping() { return 1; }\n  keep() { return 2; }\n}\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const fileNodeFor = path => previous.nodes.find(node => node.id === `file:${path}`);
+    const ownedClass = {
+      id: `class:${ownedPath}:Owned`,
+      name: 'Owned',
+      type: 'class',
+      filePath: ownedPath,
+      summary: 'Owned class',
+      tags: ['typescript'],
+      complexity: 'simple',
+    };
+    const ownedMethod = {
+      id: `function:${ownedPath}:Owned.ping`,
+      name: 'Owned.ping',
+      type: 'function',
+      filePath: ownedPath,
+      summary: 'ping',
+      tags: ['typescript'],
+      complexity: 'simple',
+    };
+    previous.nodes.push(
+      {
+        id: `function:${psPath}:Run-Setup`,
+        name: 'Run-Setup',
+        type: 'function',
+        filePath: psPath,
+        summary: 'ps1 fn',
+        tags: ['powershell'],
+        complexity: 'simple',
+      },
+      {
+        id: `function:${pyPath}:gone`,
+        name: 'gone',
+        type: 'function',
+        filePath: pyPath,
+        summary: 'gone fn',
+        tags: ['python'],
+        complexity: 'simple',
+      },
+      {
+        id: `function:${rsPath}:run`,
+        name: 'run',
+        type: 'function',
+        filePath: rsPath,
+        lineRange: [1, 1],
+        summary: 'rs trait fn',
+        tags: ['rust'],
+        complexity: 'simple',
+      },
+      ownedClass,
+      ownedMethod,
+    );
+    previous.edges.push({
+      source: ownedClass.id,
+      target: ownedMethod.id,
+      type: 'contains',
+      direction: 'forward',
+      weight: 1,
+    });
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, psPath, '# edited powershell\nWrite-Output "done"\n');
+    writeProjectFile(f.root, pyPath, 'def keep():\n    return eval("1")\n');
+    writeProjectFile(f.root, rsPath, 'impl TraitB for B { fn run(&self) {} }\n');
+    // Adding an overload on an explicitly owned class method still preserves via hasPreservedIdentity.
+    writeProjectFile(
+      f.root,
+      ownedPath,
+      'export class Owned {\n  ping() { return 1; }\n  ping(x: number) { return x; }\n  keep() { return 2; }\n}\n',
+    );
+    const headCommit = commit(f.root, 'modify blocker files and owned overload');
+
+    const scanBefore = readFileSync(join(f.intermediate, 'scan-result.json'), 'utf-8');
+    const sentinelBatchExisting = JSON.stringify({ sentinel: true, nodes: [fileNodeFor(psPath)], edges: [] });
+    const sentinelChangedFiles = JSON.stringify(['sentinel.ts']);
+    const sentinelFingerprintPatch = JSON.stringify({ sentinel: true });
+    const sentinelSymbolBaseline = JSON.stringify({ sentinel: true });
+    const sentinelRetry = JSON.stringify({
+      version: 1,
+      baseCommit: f.baseCommit,
+      headCommit,
+      attempt: 1,
+      sentinel: true,
+    });
+    writeFileSync(join(f.intermediate, 'batch-existing.json'), sentinelBatchExisting, 'utf-8');
+    writeFileSync(join(f.intermediate, 'changed-files.json'), sentinelChangedFiles, 'utf-8');
+    writeFileSync(join(f.intermediate, 'fingerprint-patch.json'), sentinelFingerprintPatch, 'utf-8');
+    writeFileSync(join(f.intermediate, 'incremental-symbol-baseline.json'), sentinelSymbolBaseline, 'utf-8');
+    writeFileSync(join(f.intermediate, 'incremental-symbol-retry.json'), sentinelRetry, 'utf-8');
+
+    const res = spawnSync(process.execPath, [prepareScript, f.root, f.baseCommit], {
+      cwd: f.root,
+      encoding: 'utf-8',
+    });
+    expect(res.status, res.stderr).toBe(3);
+    expect(res.stderr).toContain(psPath);
+    expect(res.stderr).toContain(pyPath);
+    expect(res.stderr).toContain(rsPath);
+    expect(res.stderr).not.toContain(ownedPath);
+
+    const plan = f.read('incremental-plan.json');
+    expect(plan.action).toBe('BLOCKED');
+    expect(plan.plannedAction).toBe('PARTIAL_UPDATE');
+    expect(plan.baseCommit).toBe(f.baseCommit);
+    expect(plan.headCommit).toBe(headCommit);
+    expect(plan.unverifiedReplacements).toEqual({
+      baseCommit: f.baseCommit,
+      headCommit,
+      files: [],
+    });
+    expect(plan.preflightBlockers).toEqual([
+      {
+        filePath: psPath,
+        kind: 'unsupported-or-failed-parse',
+        reasons: expect.arrayContaining([expect.any(String)]),
+      },
+      {
+        filePath: pyPath,
+        kind: 'blocked-deletion',
+        reasons: expect.arrayContaining([expect.stringMatching(/eval|Compatible source evidence/i)]),
+      },
+      {
+        filePath: rsPath,
+        kind: 'unmappable-or-ambiguous-baseline',
+        reasons: expect.arrayContaining([expect.any(String)]),
+      },
+    ]);
+
+    // Nothing besides diagnostic incremental-plan.json was advanced or reset.
+    expect(readFileSync(join(f.intermediate, 'scan-result.json'), 'utf-8')).toBe(scanBefore);
+    expect(readFileSync(join(f.intermediate, 'batch-existing.json'), 'utf-8')).toBe(sentinelBatchExisting);
+    expect(readFileSync(join(f.intermediate, 'changed-files.json'), 'utf-8')).toBe(sentinelChangedFiles);
+    expect(readFileSync(join(f.intermediate, 'fingerprint-patch.json'), 'utf-8')).toBe(sentinelFingerprintPatch);
+    expect(readFileSync(join(f.intermediate, 'incremental-symbol-baseline.json'), 'utf-8')).toBe(sentinelSymbolBaseline);
+    expect(readFileSync(join(f.intermediate, 'incremental-symbol-retry.json'), 'utf-8')).toBe(sentinelRetry);
+
+    // Ignoring exit code 3 and running merge or finalize must fail closed on BLOCKED.
+    const blockedMerge = spawnSync(python, [mergeScript, f.root], { cwd: f.root, encoding: 'utf-8' });
+    expect(blockedMerge.status).toBe(1);
+    expect(blockedMerge.stderr).toContain('BLOCKED');
+    const blockedFinalize = spawnSync(process.execPath, [finalizeScript, f.root], { cwd: f.root, encoding: 'utf-8' });
+    expect(blockedFinalize.status).toBe(1);
+  });
+
+  it('supports bare and subset --allow-unverified-files through merge and finalize while enforcing whole-file coverage and strict validation on other files', () => {
+    const psPath = 'scripts/setup.ps1';
+    const pyPath = 'src/eval_mod.py';
+    const normalPath = 'src/a.ts';
+    const f = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+      [pyPath]: 'class Box:\n    def blocked(self):\n        return 1\ndef deleted_ok():\n    return 2\ndef keep():\n    return 3\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const psFileNode = previous.nodes.find(node => node.id === `file:${psPath}`);
+    const pyFileNode = previous.nodes.find(node => node.id === `file:${pyPath}`);
+    const boxClassNode = {
+      id: `class:${pyPath}:Box`,
+      name: 'Box',
+      type: 'class',
+      filePath: pyPath,
+      summary: 'Box class',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+    const boxBlockedNode = {
+      id: `function:${pyPath}:Box.blocked`,
+      name: 'Box.blocked',
+      type: 'function',
+      filePath: pyPath,
+      summary: 'blocked py method',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+    previous.nodes.push(
+      {
+        id: `function:${psPath}:Run-Setup`,
+        name: 'Run-Setup',
+        type: 'function',
+        filePath: psPath,
+        summary: 'ps1 fn',
+        tags: ['powershell'],
+        complexity: 'simple',
+      },
+      boxClassNode,
+      boxBlockedNode,
+      {
+        id: `function:${pyPath}:deleted_ok`,
+        name: 'deleted_ok',
+        type: 'function',
+        filePath: pyPath,
+        summary: 'deleted py fn',
+        tags: ['python'],
+        complexity: 'simple',
+      },
+      {
+        id: `function:${pyPath}:keep`,
+        name: 'keep',
+        type: 'function',
+        filePath: pyPath,
+        summary: 'keep py fn',
+        tags: ['python'],
+        complexity: 'simple',
+      },
+    );
+    previous.edges.push({
+      source: boxClassNode.id,
+      target: boxBlockedNode.id,
+      type: 'contains',
+      direction: 'forward',
+      weight: 1,
+    });
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, psPath, '# updated\nWrite-Output "done"\n');
+    writeProjectFile(
+      f.root,
+      pyPath,
+      'class Box:\n    pass\nsetattr(Box, "bl" + "ocked", lambda self: None)\ndef keep():\n    return 3\n',
+    );
+    writeProjectFile(f.root, normalPath, f.source([...f.names, 'added']));
+    const headCommit = commit(f.root, 'modify two blockers and normal ts file');
+    const before = f.persisted();
+
+    // Subset approving only psPath still leaves pyPath unapproved -> exit 3.
+    const partial = spawnSync(
+      process.execPath,
+      [prepareScript, f.root, f.baseCommit, `--allow-unverified-files=${psPath}`],
+      { cwd: f.root, encoding: 'utf-8' },
+    );
+    expect(partial.status, partial.stderr).toBe(3);
+    expect(partial.stderr).toContain(pyPath);
+    expect(partial.stderr).not.toContain(`- ${psPath}`);
+
+    // Approving subset covering both blockers succeeds in Phase 0.
+    const subsetPrep = prepare(f.root, f.baseCommit, [`--allow-unverified-files=${pyPath},${psPath}`]);
+    expect(subsetPrep.plan.unverifiedReplacements).toEqual({
+      baseCommit: f.baseCommit,
+      headCommit,
+      files: [psPath, pyPath],
+    });
+    expect(subsetPrep.plan.preflightBlockers.map(b => b.filePath)).toEqual([psPath, pyPath]);
+
+    // Bare --allow-unverified-files also approves all blockers cleanly.
+    const barePrep = prepare(f.root, f.baseCommit, ['--allow-unverified-files']);
+    expect(barePrep.plan.unverifiedReplacements).toEqual({
+      baseCommit: f.baseCommit,
+      headCommit,
+      files: [psPath, pyPath],
+    });
+
+    const keepPyNode = {
+      id: `function:${pyPath}:keep`,
+      name: 'keep',
+      type: 'function',
+      filePath: pyPath,
+      summary: 'keep py fn',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+
+    // 1. Missing whole-file coverage on an unverified-replaced file MUST still fail merge and finalize.
+    f.write('batch-1.json', {
+      nodes: [pyFileNode, boxClassNode, keepPyNode, f.fileNode, f.classNode, ...f.methodNodes],
+      edges: f.methodNodes.map(m => ({ source: f.classNode.id, target: m.id, type: 'contains', direction: 'forward', weight: 1 })),
+    });
+    const missingWholeFileMerge = spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' });
+    expect(missingWholeFileMerge.status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').errors).toContainEqual(
+      expect.stringContaining(psPath),
+    );
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // 2. Strict validation still applies to normal modified files (omitting method1 from a.ts fails).
+    f.write('batch-1.json', {
+      nodes: [psFileNode, pyFileNode, boxClassNode, keepPyNode, f.fileNode, f.classNode, f.methodNodes[0]],
+      edges: [{ source: f.classNode.id, target: f.methodNodes[0].id, type: 'contains', direction: 'forward', weight: 1 }],
+    });
+    const missingNormalMerge = spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' });
+    expect(missingNormalMerge.status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').unresolvedFiles).toEqual([normalPath]);
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // 3. Valid replacement for blockers + full symbols for normalPath succeeds through merge and finalize.
+    f.write('batch-1.json', {
+      nodes: [psFileNode, pyFileNode, boxClassNode, keepPyNode, f.fileNode, f.classNode, ...f.methodNodes],
+      edges: f.methodNodes.map(m => ({ source: f.classNode.id, target: m.id, type: 'contains', direction: 'forward', weight: 1 })),
+    });
+    run(python, [mergeScript, f.root], f.root);
+    const report = f.read('incremental-symbol-report.json');
+    expect(report.ok).toBe(true);
+    expect(report.unresolvedFiles).toEqual([]);
+    expect(report.unverifiedReplacedFiles).toEqual([psPath, pyPath]);
+    const psReport = report.files.find(file => file.filePath === psPath);
+    expect(psReport.missing[0].status).toBe('unverified-replaced');
+    const pyReport = report.files.find(file => file.filePath === pyPath);
+    expect(pyReport.missing).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: boxBlockedNode.id, status: 'unverified-replaced' }),
+        expect.objectContaining({ id: `function:${pyPath}:deleted_ok`, status: 'deleted' }),
+      ]),
+    );
+
+    run(process.execPath, [finalizeScript, f.root], f.root);
+    const [graph, fingerprints, meta] = f.persisted().map(JSON.parse);
+    expect(graph.nodes.some(node => node.id === `function:${psPath}:Run-Setup`)).toBe(false);
+    expect(graph.nodes.some(node => node.id === `file:${psPath}`)).toBe(true);
+    expect(graph.nodes.some(node => node.id === 'file:src/b.ts')).toBe(true);
+    for (const baseline of [graph.project, fingerprints, meta]) expect(baseline.gitCommitHash).toBe(headCommit);
+  });
+
+  it('rejects non-blocker paths, invalid flags, and tampered or commit-mismatched unverifiedReplacements', () => {
+    const psPath = 'scripts/setup.ps1';
+    const normalPath = 'src/a.ts';
+    const f = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const psFileNode = previous.nodes.find(node => node.id === `file:${psPath}`);
+    previous.nodes.push({
+      id: `function:${psPath}:Run-Setup`,
+      name: 'Run-Setup',
+      type: 'function',
+      filePath: psPath,
+      summary: 'ps1 fn',
+      tags: ['powershell'],
+      complexity: 'simple',
+    });
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, psPath, '# edited\nWrite-Output "done"\n');
+    writeProjectFile(f.root, normalPath, f.source([...f.names, 'added']));
+    const headCommit = commit(f.root, 'modify blocker and normal file');
+
+    const scanBefore = readFileSync(join(f.intermediate, 'scan-result.json'), 'utf-8');
+    const sentinelBatch = JSON.stringify({ sentinel: true });
+    const sentinelRetry = JSON.stringify({
+      version: 1,
+      baseCommit: f.baseCommit,
+      headCommit,
+      attempt: 1,
+      sentinel: true,
+    });
+    writeFileSync(join(f.intermediate, 'batch-existing.json'), sentinelBatch, 'utf-8');
+    writeFileSync(join(f.intermediate, 'incremental-symbol-retry.json'), sentinelRetry, 'utf-8');
+
+    // Non-blocker path in --allow-unverified-files fails closed with exit 1 and leaves artifacts untouched.
+    const nonBlocker = spawnSync(
+      process.execPath,
+      [prepareScript, f.root, f.baseCommit, `--allow-unverified-files=${psPath},${normalPath}`],
+      { cwd: f.root, encoding: 'utf-8' },
+    );
+    expect(nonBlocker.status).toBe(1);
+    expect(nonBlocker.stderr).toContain(normalPath);
+    expect(readFileSync(join(f.intermediate, 'scan-result.json'), 'utf-8')).toBe(scanBefore);
+    expect(readFileSync(join(f.intermediate, 'batch-existing.json'), 'utf-8')).toBe(sentinelBatch);
+    expect(readFileSync(join(f.intermediate, 'incremental-symbol-retry.json'), 'utf-8')).toBe(sentinelRetry);
+
+    // Invalid flag variations exit 1 cleanly.
+    for (const badArgs of [
+      ['--allow-unverified-files='],
+      ['--allow-unverified-files=../escape.ps1'],
+      ['--allow-unverified-files=/abs/setup.ps1'],
+      [`--allow-unverified-files=${psPath},`],
+      ['--allow-unverified-files', `--allow-unverified-files=${psPath}`],
+    ]) {
+      const bad = spawnSync(process.execPath, [prepareScript, f.root, f.baseCommit, ...badArgs], {
+        cwd: f.root,
+        encoding: 'utf-8',
+      });
+      expect(bad.status, `${badArgs.join(' ')}`).toBe(1);
+    }
+
+    // Prepare cleanly with --allow-unverified-files, then verify tampered plan rejections in merge and finalize.
+    const prepared = prepare(f.root, f.baseCommit, ['--allow-unverified-files']);
+    const before = f.persisted();
+    f.write('batch-1.json', {
+      nodes: [psFileNode, f.fileNode, f.classNode, ...f.methodNodes],
+      edges: f.methodNodes.map(m => ({ source: f.classNode.id, target: m.id, type: 'contains', direction: 'forward', weight: 1 })),
+    });
+
+    // (a) Non-blocker path injected into unverifiedReplacements.files
+    f.write('incremental-plan.json', {
+      ...prepared.plan,
+      unverifiedReplacements: { baseCommit: f.baseCommit, headCommit, files: [psPath, normalPath] },
+    });
+    expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').errors).toContainEqual(
+      expect.stringContaining(normalPath),
+    );
+    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // (b) Missing preflightBlockers
+    const planWithoutBlockers = { ...prepared.plan };
+    delete planWithoutBlockers.preflightBlockers;
+    f.write('incremental-plan.json', planWithoutBlockers);
+    expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').errors).toContainEqual(
+      expect.stringContaining('preflightBlockers'),
+    );
+    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // (c) Commit mismatch on unverifiedReplacements (even with files: [])
+    f.write('incremental-plan.json', {
+      ...prepared.plan,
+      unverifiedReplacements: { baseCommit: f.baseCommit, headCommit: f.baseCommit, files: [] },
+    });
+    expect(spawnSync(python, [mergeScript, f.root]).status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').errors).toContainEqual(
+      expect.stringContaining('commits do not match'),
+    );
+    expect(spawnSync(process.execPath, [finalizeScript, f.root]).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+  });
+
+  it('never fires exit code 3 on FULL_UPDATE or SKIP and handles --allow-unverified-files cleanly on empty-blocker plans', () => {
+    // 1. FULL_UPDATE (>80% code/script turnover) with a .ps1 unowned callable blocker file
+    const psPath = 'scripts/setup.ps1';
+    const fullFixture = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+    });
+    const fullPrev = JSON.parse(fullFixture.persisted()[0]);
+    fullPrev.nodes.push({
+      id: `function:${psPath}:Run-Setup`,
+      name: 'Run-Setup',
+      type: 'function',
+      filePath: psPath,
+      summary: 'ps1 fn',
+      tags: ['powershell'],
+      complexity: 'simple',
+    });
+    writeFileSync(join(fullFixture.dataDir, 'knowledge-graph.json'), JSON.stringify(fullPrev));
+    writeProjectFile(fullFixture.root, psPath, '# rewritten\nWrite-Output "done"\n');
+    writeProjectFile(fullFixture.root, 'src/a.ts', fullFixture.source([...fullFixture.names, 'added']));
+    writeProjectFile(fullFixture.root, 'src/b.ts', 'export const bNew = 2;\n');
+    writeProjectFile(fullFixture.root, 'src/c.ts', 'export const cNew = 3;\n');
+    writeProjectFile(fullFixture.root, 'src/d.ts', 'export const dNew = 4;\n');
+    const fullHead = commit(fullFixture.root, 'rewrite all 5 code/script files');
+
+    for (const extraArgs of [[], ['--allow-unverified-files'], [`--allow-unverified-files=${psPath}`]]) {
+      const prepared = prepare(fullFixture.root, fullFixture.baseCommit, extraArgs);
+      expect(prepared.plan.action).toBe('FULL_UPDATE');
+      expect(prepared.plan.preflightBlockers).toEqual([]);
+      expect(prepared.plan.unverifiedReplacements).toEqual({
+        baseCommit: fullFixture.baseCommit,
+        headCommit: fullHead,
+        files: [],
+      });
+    }
+
+    // 2. SKIP (cosmetic edit) and empty-blocker PARTIAL_UPDATE
+    const skipFixture = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+      'src/cosmetic.ts': 'export function calc() { return 1; }\n',
+    });
+    writeProjectFile(skipFixture.root, 'src/cosmetic.ts', 'export function calc() { return 2; }\n');
+    const skipHead = commit(skipFixture.root, 'cosmetic edit');
+    for (const extraArgs of [[], ['--allow-unverified-files'], [`--allow-unverified-files=${psPath}`]]) {
+      const prepared = prepare(skipFixture.root, skipFixture.baseCommit, extraArgs);
+      expect(prepared.plan.action).toBe('SKIP');
+      expect(prepared.plan.preflightBlockers).toEqual([]);
+      expect(prepared.plan.unverifiedReplacements).toEqual({
+        baseCommit: skipFixture.baseCommit,
+        headCommit: skipHead,
+        files: [],
+      });
+    }
+    run(process.execPath, [finalizeScript, skipFixture.root], skipFixture.root);
+    expect(JSON.parse(skipFixture.persisted()[2]).gitCommitHash).toBe(skipHead);
+
+    // 3. Empty-blocker PARTIAL_UPDATE accepts bare --allow-unverified-files and rejects subset non-blocker
+    writeProjectFile(skipFixture.root, 'src/cosmetic.ts', 'export function calcRenamed() { return 2; }\n');
+    const partialHead = commit(skipFixture.root, 'structural edit on clean ts file');
+    const cleanBare = prepare(skipFixture.root, skipHead, ['--allow-unverified-files']);
+    expect(cleanBare.plan.action).toBe('PARTIAL_UPDATE');
+    expect(cleanBare.plan.preflightBlockers).toEqual([]);
+    expect(cleanBare.plan.unverifiedReplacements).toEqual({
+      baseCommit: skipHead,
+      headCommit: partialHead,
+      files: [],
+    });
+    const cleanSubset = spawnSync(
+      process.execPath,
+      [prepareScript, skipFixture.root, skipHead, '--allow-unverified-files=src/cosmetic.ts'],
+      { cwd: skipFixture.root, encoding: 'utf-8' },
+    );
+    expect(cleanSubset.status).toBe(1);
+    expect(cleanSubset.stderr).toContain('src/cosmetic.ts');
+  });
+
+  it('keeps approved blocker file A out of retry batches while strictly retrying and validating normal file B', () => {
+    const fileA = 'scripts/setup.ps1';
+    const fileB = 'src/a.ts';
+    const f = symbolFixture(2, {
+      [fileA]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const fileANode = {
+      ...previous.nodes.find(node => node.id === `file:${fileA}`),
+      summary: 'Fresh ps1 replacement',
+    };
+    previous.nodes.push({
+      id: `function:${fileA}:Run-Setup`,
+      name: 'Run-Setup',
+      type: 'function',
+      filePath: fileA,
+      summary: 'legacy ps1 fn',
+      tags: ['powershell'],
+      complexity: 'simple',
+    });
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, fileA, '# replaced\nWrite-Output "ok"\n');
+    writeProjectFile(f.root, fileB, f.source([...f.names, 'added']));
+    const headCommit = commit(f.root, 'modify blocker A and normal file B');
+    const before = f.persisted();
+
+    const prepared = prepare(f.root, f.baseCommit, [`--allow-unverified-files=${fileA}`]);
+    expect(prepared.plan.unverifiedReplacements).toEqual({
+      baseCommit: f.baseCommit,
+      headCommit,
+      files: [fileA],
+    });
+
+    // Initial Phase 2 batch replaces A at file level, and omits method1 from B.
+    f.write('batch-1.json', {
+      nodes: [fileANode, f.fileNode, f.classNode, f.methodNodes[0]],
+      edges: [
+        { source: f.classNode.id, target: f.methodNodes[0].id, type: 'contains', direction: 'forward', weight: 1 },
+        { source: fileANode.id, target: f.methodNodes[0].id, type: 'calls', direction: 'forward', weight: 0.7 },
+      ],
+    });
+    expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+
+    const firstReport = f.read('incremental-symbol-report.json');
+    expect(firstReport.ok).toBe(false);
+    expect(firstReport.unresolvedFiles).toEqual([fileB]);
+    expect(firstReport.files.find(file => file.filePath === fileA).missing[0].status).toBe('unverified-replaced');
+
+    run(process.execPath, [retryScript, f.root], f.root);
+    const retry = f.read('incremental-symbol-retry.json');
+    expect(retry.filesToReanalyze).toEqual([fileB]);
+    expect(retry.batches.flatMap(batch => batch.files.map(file => file.path))).toEqual([fileB]);
+
+    // Blocker file A's fresh replacement is compacted into batch-0.json alongside unchanged files, and plan survives.
+    const compacted = f.read('batch-0.json');
+    expect(compacted.nodes.find(node => node.id === fileANode.id)?.summary).toBe(fileANode.summary);
+    expect(compacted.nodes.some(node => node.filePath === fileB)).toBe(false);
+    expect(f.read('incremental-plan.json').unverifiedReplacements).toEqual({
+      baseCommit: f.baseCommit,
+      headCommit,
+      files: [fileA],
+    });
+
+    // If retry still omits method1 from B, merge and finalize still block!
+    for (const batch of retry.batches) {
+      f.write(`batch-${batch.batchIndex}.json`, {
+        nodes: [f.fileNode, f.classNode, f.methodNodes[0]],
+        edges: [{ source: f.classNode.id, target: f.methodNodes[0].id, type: 'contains', direction: 'forward', weight: 1 }],
+      });
+    }
+    expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // Repair B properly in retry batch: merge and finalize succeed!
+    for (const batch of retry.batches) {
+      f.write(`batch-${batch.batchIndex}.json`, {
+        nodes: [f.fileNode, f.classNode, ...f.methodNodes],
+        edges: f.methodNodes.map(m => ({ source: f.classNode.id, target: m.id, type: 'contains', direction: 'forward', weight: 1 })),
+      });
+    }
+    run(python, [mergeScript, f.root], f.root);
+    const secondReport = f.read('incremental-symbol-report.json');
+    expect(secondReport.ok).toBe(true);
+    expect(secondReport.unresolvedFiles).toEqual([]);
+    expect(secondReport.unverifiedReplacedFiles).toEqual([fileA]);
+    expect(secondReport.files.find(file => file.filePath === fileA).missing[0].status).toBe('unverified-replaced');
+
+    run(process.execPath, [finalizeScript, f.root], f.root);
+    const [graph, fingerprints, meta] = f.persisted().map(JSON.parse);
+    expect(graph.nodes.find(node => node.id === fileANode.id)?.summary).toBe(fileANode.summary);
+    expect(graph.nodes.some(node => node.id === `function:${fileA}:Run-Setup`)).toBe(false);
+    expect(graph.nodes.some(node => node.id === f.methodNodes[1].id)).toBe(true);
+    expect(graph.nodes.some(node => node.id === 'file:src/b.ts')).toBe(true);
+    expect(graph.edges.some(edge => edge.source === fileANode.id && edge.target === f.methodNodes[0].id && edge.type === 'calls')).toBe(true);
+    for (const baseline of [graph.project, fingerprints, meta]) expect(baseline.gitCommitHash).toBe(headCommit);
+  });
+
+  it('still blocks and retries when an approved --allow-unverified-files file omits a still-present symbol (I-3)', () => {
+    const pyPath = 'src/eval_mod.py';
+    const f = symbolFixture(2, {
+      [pyPath]: 'class Box:\n    def blocked(self):\n        return 1\ndef still_alive():\n    return 2\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const pyFileNode = previous.nodes.find(node => node.id === `file:${pyPath}`);
+    const boxClassNode = {
+      id: `class:${pyPath}:Box`,
+      name: 'Box',
+      type: 'class',
+      filePath: pyPath,
+      summary: 'Box class',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+    const boxBlockedNode = {
+      id: `function:${pyPath}:Box.blocked`,
+      name: 'Box.blocked',
+      type: 'function',
+      filePath: pyPath,
+      summary: 'blocked py method',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+    const stillAliveNode = {
+      id: `function:${pyPath}:still_alive`,
+      name: 'still_alive',
+      type: 'function',
+      filePath: pyPath,
+      summary: 'still alive py fn',
+      tags: ['python'],
+      complexity: 'simple',
+    };
+    previous.nodes.push(boxClassNode, boxBlockedNode, stillAliveNode);
+    previous.edges.push({
+      source: boxClassNode.id,
+      target: boxBlockedNode.id,
+      type: 'contains',
+      direction: 'forward',
+      weight: 1,
+    });
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(
+      f.root,
+      pyPath,
+      'class Box:\n    pass\nsetattr(Box, "bl" + "ocked", lambda self: None)\ndef still_alive():\n    return 2\n',
+    );
+    const headCommit = commit(f.root, 'modify python blocker while keeping still_alive');
+    const before = f.persisted();
+
+    const prepared = prepare(f.root, f.baseCommit, [`--allow-unverified-files=${pyPath}`]);
+    expect(prepared.plan.unverifiedReplacements.files).toEqual([pyPath]);
+
+    // LLM omits both Box.blocked (unknown) and still_alive (still-present).
+    f.write('batch-1.json', {
+      nodes: [pyFileNode, boxClassNode],
+      edges: [],
+    });
+    expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    const firstReport = f.read('incremental-symbol-report.json');
+    expect(firstReport.ok).toBe(false);
+    expect(firstReport.unresolvedFiles).toEqual([pyPath]);
+    expect(firstReport.files.find(file => file.filePath === pyPath).missing).toEqual([
+      expect.objectContaining({ id: boxBlockedNode.id, status: 'unverified-replaced' }),
+      expect.objectContaining({ id: stillAliveNode.id, status: 'still-present' }),
+    ]);
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // Targeted retry schedules pyPath, and repairing still_alive allows merge & finalize to pass.
+    run(process.execPath, [retryScript, f.root], f.root);
+    const retry = f.read('incremental-symbol-retry.json');
+    expect(retry.filesToReanalyze).toEqual([pyPath]);
+    for (const batch of retry.batches) {
+      f.write(`batch-${batch.batchIndex}.json`, {
+        nodes: [pyFileNode, boxClassNode, stillAliveNode],
+        edges: [],
+      });
+    }
+    run(python, [mergeScript, f.root], f.root);
+    const secondReport = f.read('incremental-symbol-report.json');
+    expect(secondReport.ok).toBe(true);
+    expect(secondReport.files.find(file => file.filePath === pyPath).missing).toEqual([
+      expect.objectContaining({ id: boxBlockedNode.id, status: 'unverified-replaced' }),
+    ]);
+    run(process.execPath, [finalizeScript, f.root], f.root);
+    const [graph, , meta] = f.persisted().map(JSON.parse);
+    expect(meta.gitCommitHash).toBe(headCommit);
+    expect(graph.nodes.some(node => node.id === stillAliveNode.id)).toBe(true);
+    expect(graph.nodes.some(node => node.id === boxBlockedNode.id)).toBe(false);
+  });
+
+  it('rejects unapproved preflightBlockers even when action is tampered to PARTIAL_UPDATE and rejects forged blockers in BOTH preflightBlockers and unverifiedReplacements (I-4, N-6)', () => {
+    const psPath = 'scripts/setup.ps1';
+    const normalPath = 'src/a.ts';
+    const f = symbolFixture(2, {
+      [psPath]: 'function Run-Setup {\n  Write-Output "hi"\n}\n',
+    });
+    const previous = JSON.parse(f.persisted()[0]);
+    const psFileNode = previous.nodes.find(node => node.id === `file:${psPath}`);
+    const psFnNode = {
+      id: `function:${psPath}:Run-Setup`,
+      name: 'Run-Setup',
+      type: 'function',
+      filePath: psPath,
+      summary: 'ps1 fn',
+      tags: ['powershell'],
+      complexity: 'simple',
+    };
+    previous.nodes.push(psFnNode);
+    writeFileSync(join(f.dataDir, 'knowledge-graph.json'), JSON.stringify(previous));
+
+    writeProjectFile(f.root, psPath, '# edited\nWrite-Output "done"\n');
+    writeProjectFile(f.root, normalPath, f.source([...f.names, 'added']));
+    const headCommit = commit(f.root, 'modify ps1 blocker and normal ts file');
+
+    const prepared = prepare(f.root, f.baseCommit, ['--allow-unverified-files']);
+    const before = f.persisted();
+    f.write('batch-1.json', {
+      nodes: [psFileNode, psFnNode, f.fileNode, f.classNode, ...f.methodNodes],
+      edges: f.methodNodes.map(m => ({ source: f.classNode.id, target: m.id, type: 'contains', direction: 'forward', weight: 1 })),
+    });
+
+    // (a) I-4: Unapproved preflightBlockers (with action still PARTIAL_UPDATE and unverifiedReplacements cleared) fails closed even if all symbols are present.
+    f.write('incremental-plan.json', {
+      ...prepared.plan,
+      unverifiedReplacements: { baseCommit: f.baseCommit, headCommit, files: [] },
+    });
+    expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.read('incremental-symbol-report.json').errors).toContainEqual(
+      expect.stringContaining(psPath),
+    );
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    expect(f.persisted()).toEqual(before);
+
+    // (b) N-6: Forging normalPath into BOTH preflightBlockers and unverifiedReplacements.files fails closed against recomputed deterministic preflight.
+    f.write('incremental-plan.json', {
+      ...prepared.plan,
+      preflightBlockers: [
+        ...prepared.plan.preflightBlockers,
+        { filePath: normalPath, kind: 'blocked-deletion', reasons: ['forged'] },
+      ],
+      unverifiedReplacements: {
+        baseCommit: f.baseCommit,
+        headCommit,
+        files: [psPath, normalPath],
+      },
+    });
+    expect(spawnSync(python, [mergeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
+    const forgedReport = f.read('incremental-symbol-report.json');
+    expect(forgedReport.ok).toBe(false);
+    expect(forgedReport.unverifiedReplacedFiles).toEqual([psPath]);
+    expect(forgedReport.errors).toContainEqual(expect.stringContaining(normalPath));
+    expect(spawnSync(process.execPath, [finalizeScript, f.root], { encoding: 'utf-8' }).status).toBe(1);
     expect(f.persisted()).toEqual(before);
   });
 });

@@ -5,6 +5,7 @@
  * Usage:
  *   node prepare-incremental.mjs <projectRoot> <baseCommit>
  *     [--exclude <comma-separated-patterns>]
+ *     [--allow-unverified-files[=<comma-separated-paths>]]
  *
  * Writes under <UA_DIR>/intermediate:
  *   - incremental-plan.json
@@ -36,6 +37,7 @@ import {
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { detectCategory } from './scan-project.mjs';
+import { WHOLE_FILE_TYPES, preflightIncrementalSymbols } from './validate-incremental-symbols.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(__dirname, '../..');
@@ -63,15 +65,6 @@ const {
 const SCAN_SCRIPT = join(__dirname, 'scan-project.mjs');
 const IMPORT_SCRIPT = join(__dirname, 'extract-import-map.mjs');
 const GENERATED_ROOTS = new Set(['.ua', '.understand-anything']);
-const WHOLE_FILE_TYPES = new Set([
-  'file',
-  'config',
-  'document',
-  'service',
-  'pipeline',
-  'schema',
-  'resource',
-]);
 const GRAPH_NODE_CATEGORY_BY_TYPE = Object.freeze({
   document: 'docs',
   config: 'config',
@@ -367,10 +360,13 @@ function contentOnlyFingerprint(filePath) {
 async function buildCurrentFingerprints(projectRoot, paths, headCommit) {
   if (paths.length === 0) {
     return {
-      version: '1.0.0',
-      gitCommitHash: headCommit,
-      generatedAt: new Date().toISOString(),
-      files: {},
+      fingerprints: {
+        version: '1.0.0',
+        gitCommitHash: headCommit,
+        generatedAt: new Date().toISOString(),
+        files: {},
+      },
+      treeSitter: null,
     };
   }
 
@@ -382,9 +378,12 @@ async function buildCurrentFingerprints(projectRoot, paths, headCommit) {
     registry.register(treeSitter);
     registerAllParsers(registry);
     const structuralFingerprintLanguages = new Set(tsConfigs.map(config => config.id));
-    return buildFingerprintStore(projectRoot, paths, registry, headCommit, {
-      structuralFingerprintLanguages,
-    });
+    return {
+      fingerprints: buildFingerprintStore(projectRoot, paths, registry, headCommit, {
+        structuralFingerprintLanguages,
+      }),
+      treeSitter,
+    };
   } catch (error) {
     process.stderr.write(
       `Warning: prepare-incremental: structural parser initialization failed ` +
@@ -398,10 +397,13 @@ async function buildCurrentFingerprints(projectRoot, paths, headCommit) {
       });
     }
     return {
-      version: '1.0.0',
-      gitCommitHash: headCommit,
-      generatedAt: new Date().toISOString(),
-      files,
+      fingerprints: {
+        version: '1.0.0',
+        gitCommitHash: headCommit,
+        generatedAt: new Date().toISOString(),
+        files,
+      },
+      treeSitter: null,
     };
   }
 }
@@ -536,12 +538,41 @@ function pruneExistingGraph(graph, pathsToReplace, importPathsToRefresh = new Se
 function parseArgs(argv) {
   const positionals = [];
   const excludePatterns = [];
+  let allowUnverifiedMode = 'none';
+  let allowUnverifiedPaths = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--exclude') {
       const value = argv[++i];
       if (!value || value.startsWith('--')) throw new Error('--exclude requires patterns');
       excludePatterns.push(...value.split(',').map(item => item.trim()).filter(Boolean));
+    } else if (arg === '--allow-unverified-files') {
+      if (allowUnverifiedMode !== 'none') {
+        throw new Error('Duplicate or conflicting --allow-unverified-files option');
+      }
+      allowUnverifiedMode = 'all';
+    } else if (arg.startsWith('--allow-unverified-files=')) {
+      if (allowUnverifiedMode !== 'none') {
+        throw new Error('Duplicate or conflicting --allow-unverified-files option');
+      }
+      const rawValue = arg.slice('--allow-unverified-files='.length);
+      if (rawValue.trim().length === 0) {
+        throw new Error('--allow-unverified-files= requires at least one file path');
+      }
+      const rawPaths = rawValue.split(',').map(item => item.trim());
+      if (rawPaths.some(item => item.length === 0)) {
+        throw new Error('--allow-unverified-files= contains an empty path entry');
+      }
+      const normalized = [];
+      for (const rawPath of rawPaths) {
+        const clean = normalizeRelativePath(rawPath);
+        if (!clean || clean.endsWith('/')) {
+          throw new Error(`Invalid path in --allow-unverified-files: ${rawPath}`);
+        }
+        normalized.push(clean);
+      }
+      allowUnverifiedMode = 'subset';
+      allowUnverifiedPaths = sorted(normalized);
     } else if (arg.startsWith('--')) {
       throw new Error(`Unknown option: ${arg}`);
     } else {
@@ -550,10 +581,16 @@ function parseArgs(argv) {
   }
   if (positionals.length !== 2) {
     throw new Error(
-      'Usage: node prepare-incremental.mjs <projectRoot> <baseCommit> [--exclude <patterns>]',
+      'Usage: node prepare-incremental.mjs <projectRoot> <baseCommit> [--exclude <patterns>] [--allow-unverified-files[=<paths>]]',
     );
   }
-  return { projectRoot: positionals[0], baseCommit: positionals[1], excludePatterns };
+  return {
+    projectRoot: positionals[0],
+    baseCommit: positionals[1],
+    excludePatterns,
+    allowUnverifiedMode,
+    allowUnverifiedPaths,
+  };
 }
 
 async function main() {
@@ -601,16 +638,10 @@ async function main() {
   if (!Array.isArray(baselineGraph.nodes) || !Array.isArray(baselineGraph.edges)) {
     throw new Error('A valid previous graph is required for incremental symbol protection');
   }
-  if (existingSnapshot?.baseCommit !== baseCommit || !existingSnapshot.graph) {
-    if (graph?.project?.gitCommitHash && graph.project.gitCommitHash !== baseCommit) {
-      throw new Error('Previous graph commit does not match the requested base and no symbol baseline exists; cannot safely retry');
-    }
-    atomicWriteJson(baselineSnapshotPath, { baseCommit, scan: baselineScan, graph: baselineGraph });
+  const shouldWriteBaselineSnapshot = existingSnapshot?.baseCommit !== baseCommit || !existingSnapshot.graph;
+  if (shouldWriteBaselineSnapshot && graph?.project?.gitCommitHash && graph.project.gitCommitHash !== baseCommit) {
+    throw new Error('Previous graph commit does not match the requested base and no symbol baseline exists; cannot safely retry');
   }
-  // A failed prior attempt can leave complete or split analyzer batches behind.
-  // Remove only known internal scratch names before planning the retry so the
-  // merge cannot resurrect deleted nodes from stale output.
-  clearIncrementalScratch(intermediateDir);
 
   const currentScanPath = join(intermediateDir, 'current-scan.json');
   const currentScan = runScan(projectRoot, currentScanPath, args.excludePatterns);
@@ -661,7 +692,7 @@ async function main() {
     ...currentInventory.filter(path => !oldInventorySet.has(path)),
   ]);
 
-  const currentFingerprints = await buildCurrentFingerprints(
+  const { fingerprints: currentFingerprints, treeSitter } = await buildCurrentFingerprints(
     projectRoot,
     currentChangedPaths,
     headCommit,
@@ -742,11 +773,6 @@ async function main() {
   if (!Array.isArray(refreshedScan.languages)) refreshedScan.languages = [];
   if (!Array.isArray(refreshedScan.frameworks)) refreshedScan.frameworks = [];
 
-  // Generated-only commits intentionally keep every baseline artifact tied to
-  // the last analyzed source commit. Other zero-token paths still refresh the
-  // deterministic scan so cosmetic line counts and ignore changes are saved.
-  if (!onlyGeneratedArtifacts) atomicWriteJson(scanPath, refreshedScan);
-
   const plan = {
     baseCommit,
     headCommit,
@@ -773,6 +799,83 @@ async function main() {
       edges: baselineGraph.edges.filter(edge => ids.has(edge.source) && ids.has(edge.target)),
     };
   });
+
+  const isIncrementalGraphUpdate =
+    decision.action === 'PARTIAL_UPDATE' || decision.action === 'ARCHITECTURE_UPDATE';
+  const preflightBlockers = isIncrementalGraphUpdate
+    ? await preflightIncrementalSymbols({
+      projectRoot,
+      baseCommit,
+      headCommit,
+      symbolFiles,
+      parser: treeSitter,
+    })
+    : [];
+
+  let approvedUnverifiedPaths = [];
+  if (isIncrementalGraphUpdate) {
+    const blockerPathSet = new Set(preflightBlockers.map(blocker => blocker.filePath));
+    if (args.allowUnverifiedMode === 'subset') {
+      const nonBlockerPaths = args.allowUnverifiedPaths.filter(path => !blockerPathSet.has(path));
+      if (nonBlockerPaths.length > 0) {
+        throw new Error(
+          `--allow-unverified-files includes non-blocker path(s): ${nonBlockerPaths.join(', ')}`,
+        );
+      }
+      approvedUnverifiedPaths = args.allowUnverifiedPaths;
+    } else if (args.allowUnverifiedMode === 'all') {
+      approvedUnverifiedPaths = sorted(preflightBlockers.map(blocker => blocker.filePath));
+    }
+
+    const approvedSet = new Set(approvedUnverifiedPaths);
+    const unapprovedBlockers = preflightBlockers.filter(
+      blocker => !approvedSet.has(blocker.filePath),
+    );
+    if (unapprovedBlockers.length > 0) {
+      const diagnosticPlan = {
+        ...plan,
+        action: 'BLOCKED',
+        plannedAction: decision.action,
+        preflightBlockers,
+        unverifiedReplacements: {
+          baseCommit,
+          headCommit,
+          files: [],
+        },
+      };
+      atomicWriteJson(join(intermediateDir, 'incremental-plan.json'), diagnosticPlan);
+      const lines = [
+        `Phase 0 symbol preflight found ${unapprovedBlockers.length} blocked file(s) requiring user confirmation before analysis:`,
+        ...unapprovedBlockers.map(
+          blocker => `  - ${blocker.filePath} [${blocker.kind}]: ${blocker.reasons.join('; ')}`,
+        ),
+        'Re-run with --allow-unverified-files (all blockers) or --allow-unverified-files=<comma-separated-paths> after user confirmation, run a full rebuild (--full), or defer refresh.',
+      ];
+      process.stderr.write(`${lines.join('\n')}\n`);
+      return 3;
+    }
+  }
+
+  plan.preflightBlockers = preflightBlockers;
+  plan.unverifiedReplacements = {
+    baseCommit,
+    headCommit,
+    files: sorted(approvedUnverifiedPaths),
+  };
+
+  if (shouldWriteBaselineSnapshot) {
+    atomicWriteJson(baselineSnapshotPath, { baseCommit, scan: baselineScan, graph: baselineGraph });
+  }
+  // A failed prior attempt can leave complete or split analyzer batches behind.
+  // Remove only known internal scratch names before planning the retry so the
+  // merge cannot resurrect deleted nodes from stale output.
+  clearIncrementalScratch(intermediateDir);
+
+  // Generated-only commits intentionally keep every baseline artifact tied to
+  // the last analyzed source commit. Other zero-token paths still refresh the
+  // deterministic scan so cosmetic line counts and ignore changes are saved.
+  if (!onlyGeneratedArtifacts) atomicWriteJson(scanPath, refreshedScan);
+
   atomicWriteJson(join(intermediateDir, 'incremental-symbol-baseline.json'), {
     version: 1, baseCommit, headCommit, files: symbolFiles,
   });
@@ -813,6 +916,7 @@ async function main() {
     `delete=${deletedFiles.length}; cosmetic=${plan.cosmeticFiles.length}; ` +
     `ignored=${ignoredFiles.length}; generated=${generatedArtifactFiles.length}\n`,
   );
+  return 0;
 }
 
 function isCliEntry() {
@@ -826,7 +930,10 @@ function isCliEntry() {
 
 if (isCliEntry()) {
   try {
-    await main();
+    const exitCode = await main();
+    if (typeof exitCode === 'number' && exitCode !== 0) {
+      process.exitCode = exitCode;
+    }
   } catch (error) {
     process.stderr.write(`prepare-incremental.mjs failed: ${error.message}\n${error.stack}\n`);
     process.exit(1);

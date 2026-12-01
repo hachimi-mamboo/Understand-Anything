@@ -1,6 +1,15 @@
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { TreeSitterPlugin, builtinLanguageConfigs } from '../../../understand-anything-plugin/packages/core/dist/index.js';
-import { compareFileSymbols } from '../../../understand-anything-plugin/skills/understand/validate-incremental-symbols.mjs';
+import {
+  compareFileSymbols,
+  formatSymbolReport,
+  preflightIncrementalSymbols,
+  validateIncrementalSymbols,
+} from '../../../understand-anything-plugin/skills/understand/validate-incremental-symbols.mjs';
 
 let parser;
 beforeAll(async () => {
@@ -317,5 +326,322 @@ describe('incremental symbol matching', () => {
       base,
       deleted,
     ).missing).toEqual([expect.objectContaining({ name: 'run', status: 'deleted' })]);
+  });
+});
+
+describe('Phase 0 symbol preflight and report formatting', () => {
+  const tempRoots = [];
+  afterEach(() => {
+    for (const root of tempRoots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function gitRepo(initialFiles) {
+    const root = mkdtempSync(join(tmpdir(), 'ua-preflight-test-'));
+    tempRoots.push(root);
+    const runGit = args => {
+      const res = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+      if (res.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+      return res.stdout.trim();
+    };
+    runGit(['init', '-b', 'main']);
+    runGit(['config', 'user.email', 'test@example.com']);
+    runGit(['config', 'user.name', 'Test User']);
+    for (const [rel, content] of Object.entries(initialFiles)) {
+      const abs = join(root, rel);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    }
+    runGit(['add', '-A']);
+    runGit(['commit', '-m', 'base']);
+    const baseCommit = runGit(['rev-parse', 'HEAD']);
+    return {
+      root,
+      baseCommit,
+      commitChanges(updates) {
+        for (const [rel, content] of Object.entries(updates)) {
+          const abs = join(root, rel);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, content, 'utf8');
+        }
+        runGit(['add', '-A']);
+        runGit(['commit', '-m', 'head']);
+        return runGit(['rev-parse', 'HEAD']);
+      },
+    };
+  }
+
+  it('reuses caller parser and classifies Case A and Case B blockers without false positives on owned class methods', async () => {
+    const repo = gitRepo({
+      'scripts/unowned.ps1': 'function Run-Old { Write-Output 1 }\n',
+      'scripts/owned.ps1': 'class Host { [void]Run() {} }\n',
+      'src/syntax.ts': 'export function ok() { return 1; }\n',
+      'src/empty.ts': 'export function removed() { return 1; }\n',
+      'src/vars.py': 'def gone():\n    return 1\n',
+      'src/owned_overload.ts': 'export class Box { run() {} run(x: number) {} keep() {} }\n',
+      'src/unowned_overload.ts': 'export class Box { run() {} run(x: number) {} }\n',
+      'src/owned_deleted_ambig.ts': 'export class Box { run() {} run(x: number) {} keep() {} }\n',
+      'src/clean_delete.ts': 'export function gone() {}\nexport function keep() {}\n',
+      'src/file_only.ts': 'export const value = 1;\n',
+    });
+
+    const headCommit = repo.commitChanges({
+      'scripts/unowned.ps1': 'Write-Output 2\n',
+      'scripts/owned.ps1': 'class Host { [void]Run() {} }\n# comment\n',
+      'src/syntax.ts': 'export function ok() {\n',
+      'src/empty.ts': '// everything removed\n',
+      'src/vars.py': 'def keep():\n    return vars()\n',
+      'src/owned_overload.ts': 'export class Box { run() {} run(x: number) {} keep() { return 2; } }\n',
+      'src/unowned_overload.ts': 'export class Box { run() {} run(x: number) {} added() {} }\n',
+      'src/owned_deleted_ambig.ts': 'export class Box { keep() {} }\n',
+      'src/clean_delete.ts': 'export function keep() {}\n',
+      'src/file_only.ts': 'export const value = 2;\n',
+    });
+
+    const spy = vi.spyOn(parser, 'analyzeFileStrict');
+    const symbolFiles = [
+      {
+        filePath: 'scripts/unowned.ps1',
+        nodes: [{ id: 'function:scripts/unowned.ps1:Run-Old', name: 'Run-Old', type: 'function', filePath: 'scripts/unowned.ps1' }],
+        edges: [],
+      },
+      {
+        filePath: 'scripts/owned.ps1',
+        nodes: [
+          { id: 'class:scripts/owned.ps1:Host', name: 'Host', type: 'class', filePath: 'scripts/owned.ps1' },
+          { id: 'function:scripts/owned.ps1:Host.Run', name: 'Host.Run', type: 'function', filePath: 'scripts/owned.ps1' },
+        ],
+        edges: [{ source: 'class:scripts/owned.ps1:Host', target: 'function:scripts/owned.ps1:Host.Run', type: 'contains' }],
+      },
+      {
+        filePath: 'src/syntax.ts',
+        nodes: [{ id: 'function:src/syntax.ts:ok', name: 'ok', type: 'function', filePath: 'src/syntax.ts' }],
+        edges: [],
+      },
+      {
+        filePath: 'src/empty.ts',
+        nodes: [{ id: 'function:src/empty.ts:removed', name: 'removed', type: 'function', filePath: 'src/empty.ts' }],
+        edges: [],
+      },
+      {
+        filePath: 'src/vars.py',
+        nodes: [{ id: 'function:src/vars.py:gone', name: 'gone', type: 'function', filePath: 'src/vars.py' }],
+        edges: [],
+      },
+      {
+        filePath: 'src/owned_overload.ts',
+        nodes: [
+          { id: 'class:src/owned_overload.ts:Box', name: 'Box', type: 'class', filePath: 'src/owned_overload.ts' },
+          { id: 'function:src/owned_overload.ts:Box.run', name: 'Box.run', type: 'function', filePath: 'src/owned_overload.ts' },
+        ],
+        edges: [{ source: 'class:src/owned_overload.ts:Box', target: 'function:src/owned_overload.ts:Box.run', type: 'contains' }],
+      },
+      {
+        filePath: 'src/unowned_overload.ts',
+        nodes: [{ id: 'function:src/unowned_overload.ts:Box.run', name: 'Box.run', type: 'function', filePath: 'src/unowned_overload.ts' }],
+        edges: [],
+      },
+      {
+        filePath: 'src/owned_deleted_ambig.ts',
+        nodes: [
+          { id: 'class:src/owned_deleted_ambig.ts:Box', name: 'Box', type: 'class', filePath: 'src/owned_deleted_ambig.ts' },
+          { id: 'function:src/owned_deleted_ambig.ts:Box.run', name: 'Box.run', type: 'function', filePath: 'src/owned_deleted_ambig.ts' },
+        ],
+        edges: [{ source: 'class:src/owned_deleted_ambig.ts:Box', target: 'function:src/owned_deleted_ambig.ts:Box.run', type: 'contains' }],
+      },
+      {
+        filePath: 'src/clean_delete.ts',
+        nodes: [
+          { id: 'function:src/clean_delete.ts:gone', name: 'gone', type: 'function', filePath: 'src/clean_delete.ts' },
+          { id: 'function:src/clean_delete.ts:keep', name: 'keep', type: 'function', filePath: 'src/clean_delete.ts' },
+        ],
+        edges: [],
+      },
+      {
+        filePath: 'src/file_only.ts',
+        nodes: [{ id: 'file:src/file_only.ts', name: 'file_only.ts', type: 'file', filePath: 'src/file_only.ts' }],
+        edges: [],
+      },
+    ];
+
+    const blockers = await preflightIncrementalSymbols({
+      projectRoot: repo.root,
+      baseCommit: repo.baseCommit,
+      headCommit,
+      symbolFiles,
+      parser,
+    });
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+
+    expect(blockers).toEqual([
+      {
+        filePath: 'scripts/unowned.ps1',
+        kind: 'unsupported-or-failed-parse',
+        reasons: expect.arrayContaining([expect.stringMatching(/does not support/i)]),
+      },
+      {
+        filePath: 'src/syntax.ts',
+        kind: 'unsupported-or-failed-parse',
+        reasons: expect.arrayContaining([expect.stringMatching(/parsing failed/i)]),
+      },
+      {
+        filePath: 'src/empty.ts',
+        kind: 'blocked-deletion',
+        reasons: expect.arrayContaining([expect.stringMatching(/Empty structural extraction/i)]),
+      },
+      {
+        filePath: 'src/vars.py',
+        kind: 'blocked-deletion',
+        reasons: expect.arrayContaining([expect.stringMatching(/Aliased runtime installer|Compatible source evidence/i)]),
+      },
+      {
+        filePath: 'src/unowned_overload.ts',
+        kind: 'unmappable-or-ambiguous-baseline',
+        reasons: expect.arrayContaining([expect.stringMatching(/cannot be mapped uniquely/i)]),
+      },
+      {
+        filePath: 'src/owned_deleted_ambig.ts',
+        kind: 'unmappable-or-ambiguous-baseline',
+        reasons: expect.arrayContaining([expect.stringMatching(/cannot be mapped uniquely/i)]),
+      },
+    ]);
+  });
+
+  it('formats unverified-replaced entries cleanly in formatSymbolReport', () => {
+    const output = formatSymbolReport({
+      ok: true,
+      files: [{
+        filePath: 'scripts/setup.ps1',
+        beforeCount: 2,
+        afterCount: 1,
+        beforeSymbolCount: 1,
+        afterSymbolCount: 0,
+        missing: [{
+          id: 'function:scripts/setup.ps1:Run-Setup',
+          name: 'Run-Setup',
+          status: 'unverified-replaced',
+          reason: 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed',
+        }],
+      }],
+      unverifiedReplacedFiles: ['scripts/setup.ps1'],
+      errors: [],
+    });
+    expect(output).toContain('unverified-replaced:');
+    expect(output).toContain('Explicit unverified replacements allowed: "scripts/setup.ps1"');
+    expect(output).toContain('Symbol validation passed');
+  });
+
+  it('fails closed on BLOCKED plan, forged preflightBlockers exemptions, and still-present omissions inside approved unverified files', async () => {
+    const pyPath = 'src/eval_mod.py';
+    const normalPath = 'src/normal.ts';
+    const repo = gitRepo({
+      [pyPath]: 'class Box:\n    def blocked(self):\n        return 1\ndef still_alive():\n    return 2\n',
+      [normalPath]: 'export function keep() { return 1; }\nexport function addedTarget() { return 2; }\n',
+    });
+    const headCommit = repo.commitChanges({
+      [pyPath]: 'class Box:\n    pass\nsetattr(Box, "bl" + "ocked", lambda self: None)\ndef still_alive():\n    return 2\n',
+      [normalPath]: 'export function keep() { return 1; }\nexport function addedTarget() { return 3; }\nexport function extra() { return 4; }\n',
+    });
+
+    const uaDir = join(repo.root, '.ua');
+    const intermediateDir = join(uaDir, 'intermediate');
+    mkdirSync(intermediateDir, { recursive: true });
+
+    const baseline = {
+      version: 1,
+      baseCommit: repo.baseCommit,
+      headCommit,
+      files: [
+        {
+          filePath: pyPath,
+          nodes: [
+            { id: `file:${pyPath}`, name: 'eval_mod.py', type: 'file', filePath: pyPath },
+            { id: `class:${pyPath}:Box`, name: 'Box', type: 'class', filePath: pyPath },
+            { id: `function:${pyPath}:Box.blocked`, name: 'Box.blocked', type: 'function', filePath: pyPath },
+            { id: `function:${pyPath}:still_alive`, name: 'still_alive', type: 'function', filePath: pyPath },
+          ],
+          edges: [{ source: `class:${pyPath}:Box`, target: `function:${pyPath}:Box.blocked`, type: 'contains' }],
+        },
+        {
+          filePath: normalPath,
+          nodes: [
+            { id: `file:${normalPath}`, name: 'normal.ts', type: 'file', filePath: normalPath },
+            { id: `function:${normalPath}:keep`, name: 'keep', type: 'function', filePath: normalPath },
+            { id: `function:${normalPath}:addedTarget`, name: 'addedTarget', type: 'function', filePath: normalPath },
+          ],
+          edges: [],
+        },
+      ],
+    };
+    writeFileSync(join(intermediateDir, 'incremental-symbol-baseline.json'), JSON.stringify(baseline), 'utf8');
+
+    const assembledGraph = {
+      nodes: [
+        { id: `file:${pyPath}`, name: 'eval_mod.py', type: 'file', filePath: pyPath },
+        { id: `class:${pyPath}:Box`, name: 'Box', type: 'class', filePath: pyPath },
+        { id: `file:${normalPath}`, name: 'normal.ts', type: 'file', filePath: normalPath },
+        { id: `function:${normalPath}:keep`, name: 'keep', type: 'function', filePath: normalPath },
+        { id: `function:${normalPath}:addedTarget`, name: 'addedTarget', type: 'function', filePath: normalPath },
+      ],
+      edges: [],
+    };
+
+    // 1. BLOCKED plan must fail closed immediately.
+    writeFileSync(join(intermediateDir, 'incremental-plan.json'), JSON.stringify({
+      baseCommit: repo.baseCommit,
+      headCommit,
+      action: 'BLOCKED',
+      plannedAction: 'PARTIAL_UPDATE',
+      filesToReanalyze: [normalPath, pyPath],
+      deletedFiles: [],
+      preflightBlockers: [{ filePath: pyPath, kind: 'blocked-deletion', reasons: ['setattr'] }],
+      unverifiedReplacements: { baseCommit: repo.baseCommit, headCommit, files: [] },
+    }), 'utf8');
+    const blockedReport = await validateIncrementalSymbols(repo.root, { graph: assembledGraph, intermediateDir });
+    expect(blockedReport.ok).toBe(false);
+    expect(blockedReport.errors).toContainEqual(expect.stringMatching(/BLOCKED/i));
+
+    // 2. Approved --allow-unverified-files file omitting a still-present symbol fails validation with status 'still-present'.
+    writeFileSync(join(intermediateDir, 'incremental-plan.json'), JSON.stringify({
+      baseCommit: repo.baseCommit,
+      headCommit,
+      action: 'PARTIAL_UPDATE',
+      filesToReanalyze: [normalPath, pyPath],
+      deletedFiles: [],
+      preflightBlockers: [{ filePath: pyPath, kind: 'blocked-deletion', reasons: ['setattr'] }],
+      unverifiedReplacements: { baseCommit: repo.baseCommit, headCommit, files: [pyPath] },
+    }), 'utf8');
+    const stillPresentReport = await validateIncrementalSymbols(repo.root, { graph: assembledGraph, intermediateDir });
+    expect(stillPresentReport.ok).toBe(false);
+    expect(stillPresentReport.unresolvedFiles).toEqual([pyPath]);
+    expect(stillPresentReport.files.find(f => f.filePath === pyPath).missing).toEqual([
+      expect.objectContaining({ name: 'Box.blocked', status: 'unverified-replaced' }),
+      expect.objectContaining({ name: 'still_alive', status: 'still-present' }),
+    ]);
+
+    // 3. Forged normalPath in BOTH preflightBlockers and unverifiedReplacements.files fails closed (N-6).
+    const forgedGraph = {
+      ...assembledGraph,
+      nodes: [
+        ...assembledGraph.nodes,
+        { id: `function:${pyPath}:still_alive`, name: 'still_alive', type: 'function', filePath: pyPath },
+      ],
+    };
+    writeFileSync(join(intermediateDir, 'incremental-plan.json'), JSON.stringify({
+      baseCommit: repo.baseCommit,
+      headCommit,
+      action: 'PARTIAL_UPDATE',
+      filesToReanalyze: [normalPath, pyPath],
+      deletedFiles: [],
+      preflightBlockers: [
+        { filePath: pyPath, kind: 'blocked-deletion', reasons: ['setattr'] },
+        { filePath: normalPath, kind: 'blocked-deletion', reasons: ['forged'] },
+      ],
+      unverifiedReplacements: { baseCommit: repo.baseCommit, headCommit, files: [normalPath, pyPath] },
+    }), 'utf8');
+    const forgedReport = await validateIncrementalSymbols(repo.root, { graph: forgedGraph, intermediateDir });
+    expect(forgedReport.ok).toBe(false);
+    expect(forgedReport.unverifiedReplacedFiles).toEqual([pyPath]);
+    expect(forgedReport.errors).toContainEqual(expect.stringContaining(normalPath));
   });
 });

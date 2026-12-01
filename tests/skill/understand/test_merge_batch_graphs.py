@@ -1660,6 +1660,26 @@ class TestUaDirResolution(unittest.TestCase):
         )
         self.assertFalse((self.tmp / ".ua" / "intermediate" / "assembled-graph.json").exists())
 
+    def test_blocked_plan_fails_closed_before_merging(self) -> None:
+        import json as _j
+        import subprocess
+        inter = self._write_batch(".ua", "batch-1.json", [_file_node("src/a.ts")])
+        (inter / "incremental-plan.json").write_text(_j.dumps({
+            "action": "BLOCKED",
+            "plannedAction": "PARTIAL_UPDATE",
+            "baseCommit": "abc",
+            "headCommit": "def",
+            "filesToReanalyze": ["src/a.ts"],
+            "preflightBlockers": [{"filePath": "src/a.ts", "kind": "blocked-deletion", "reasons": ["blocked"]}],
+        }), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(_MODULE_PATH), str(self.tmp)],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("BLOCKED", proc.stderr)
+        self.assertFalse((inter / "assembled-graph.json").exists())
+
 
 class TestIncrementalEdgeCandidates(unittest.TestCase):
     def test_preserves_only_current_normalized_dangling_edges(self) -> None:

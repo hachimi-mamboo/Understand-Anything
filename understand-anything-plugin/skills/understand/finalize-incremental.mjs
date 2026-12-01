@@ -23,7 +23,12 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { validateIncrementalSymbols, formatSymbolReport } from './validate-incremental-symbols.mjs';
+import {
+  WHOLE_FILE_TYPES,
+  formatSymbolReport,
+  hasAnalyzedFileCoverage,
+  validateIncrementalSymbols,
+} from './validate-incremental-symbols.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pluginRoot = resolve(__dirname, '../..');
@@ -47,15 +52,6 @@ const LAYER_NODE_TYPES = new Set([
   'schema',
   'resource',
   'endpoint',
-]);
-const WHOLE_FILE_TYPES = new Set([
-  'file',
-  'config',
-  'document',
-  'service',
-  'pipeline',
-  'schema',
-  'resource',
 ]);
 
 function readJson(path, fallback = null) {
@@ -105,18 +101,6 @@ function buildPathIndex(nodes) {
     }
   }
   return index;
-}
-
-function hasAnalyzedFileCoverage(nodes, filePath) {
-  return nodes.some(node => {
-    const path = normalizeRelativePath(node.filePath);
-    if (path !== filePath || typeof node.id !== 'string') return false;
-    if (WHOLE_FILE_TYPES.has(node.type)) return node.id === `${node.type}:${filePath}`;
-    if (node.type === 'table' || node.type === 'endpoint') {
-      return node.id.startsWith(`${node.type}:${filePath}:`);
-    }
-    return false;
-  });
 }
 
 function resolveNodeRef(value, nodeIds, pathIndex) {
@@ -412,6 +396,9 @@ async function main() {
 
   if (plan.action === 'FULL_UPDATE') {
     throw new Error('FULL_UPDATE must run the full /understand pipeline');
+  }
+  if (plan.action === 'BLOCKED') {
+    throw new Error('Incremental plan is BLOCKED by unapproved preflight blockers; baseline not advanced');
   }
   if (plan.action === 'SKIP' && isGeneratedOnly(plan)) {
     process.stdout.write('Generated artifacts only: analysis baseline unchanged\n');

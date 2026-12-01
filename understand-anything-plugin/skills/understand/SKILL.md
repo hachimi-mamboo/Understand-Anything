@@ -212,12 +212,26 @@ Determine whether to run a full analysis or incremental update.
      --exclude "$EXCLUDE_PATTERNS"
    ```
 
-   The helper uses parameterized `git diff --name-status -z`, performs a fresh deterministic scan with the current `.understandignore` / `--exclude` rules, compares structural fingerprints, selectively refreshes imports, and atomically writes:
+   The helper uses parameterized `git diff --name-status -z`, performs a fresh deterministic scan with the current `.understandignore` / `--exclude` rules, compares structural fingerprints, selectively refreshes imports, runs a zero-token Phase 0 deterministic symbol preflight on reanalyzed files with previous symbols, and (when preflight passes) atomically writes:
    - `$UA_DIR/intermediate/incremental-plan.json`
    - `$UA_DIR/intermediate/scan-result.json`
    - `$UA_DIR/intermediate/changed-files.json`
    - `$UA_DIR/intermediate/batch-existing.json` for partial/architecture updates
    - `$UA_DIR/intermediate/incremental-symbol-baseline.json`, the previous node inventory for reanalyzed files, bound to the base/head commits
+
+   **Phase 0 preflight blocker gate (exit code `3`):** When `prepare-incremental.mjs` exits with exit code `3`, it found deterministic symbol-gate blockers and wrote diagnostic `$UA_DIR/intermediate/incremental-plan.json` (`action: "BLOCKED"`, `plannedAction`, `preflightBlockers`) plus ephemeral scan/import scratch (`current-scan.json`, `incremental-import-*.json`) while leaving `scan-result.json`, baselines, `batch-existing.json`, and any retry quota untouched. **STOP** immediately before Phase 1.5/2 (zero LLM tokens spent). Inspect `preflightBlockers` in `$UA_DIR/intermediate/incremental-plan.json`, present the exact blocked files (`filePath`, `kind`, and `reasons`) to the user, and ask for an explicit user choice among:
+   - **(a)** Re-running `prepare-incremental.mjs` with `--allow-unverified-files` (all reported blockers) or `--allow-unverified-files=<comma-separated-paths>` (a user-confirmed subset) so confirmed blocker files can permit unverified (`unknown`) symbol replacements locally at whole-file coverage while `still-present` symbols continue blocking and unchanged/other modified files keep full strict symbol validation:
+     ```bash
+     node "<SKILL_DIR>/prepare-incremental.mjs" \
+       "$PROJECT_ROOT" \
+       "$LAST_COMMIT_HASH" \
+       --allow-unverified-files
+     ```
+     (or `--allow-unverified-files=<comma-separated-paths>`, plus `--exclude "$EXCLUDE_PATTERNS"` when non-empty)
+   - **(b)** Running a full rebuild (`--full`), or
+   - **(c)** Deferring the refresh and reusing the existing graph (stop without modifying graph or baselines).
+
+   **Never** pass `--allow-unverified-files` silently without explicit user confirmation, and **never** silently fall back to `--full`. `FULL_UPDATE` and `SKIP` plans never trigger exit code `3`.
 
    Read `incremental-plan.json` and store its `action`, `filesToReanalyze`, `deletedFiles`, `rerunArchitecture`, and `rerunTour` values. Follow this gate:
 
@@ -415,7 +429,7 @@ Include the script's warnings in `$PHASE_WARNINGS` for the reviewer.
 
 The merge combines `batch-existing.json` with any fresh batch output. Its import recovery reads the already-refreshed `scan-result.json`, so added and removed imports are reflected during this same run. Require a successful exit as well as `assembled-graph.json` before continuing. A failed merge can deliberately leave an incomplete candidate for diagnosis.
 
-**Symbol-loss gate and one targeted retry:** Merge invokes `validate-incremental-symbols.mjs`. Read `incremental-symbol-report.json`: it reports per-file before/after counts and missing node IDs/names even when counts stay equal. Missing functions, classes, and methods (including `classes[].methods`) are classified against base/current source with the same strict parser. Only confirmed source deletions are allowed; still-present and unknown symbols block publication.
+**Symbol-loss gate and one targeted retry:** Merge invokes `validate-incremental-symbols.mjs`. Read `incremental-symbol-report.json`: it reports per-file before/after counts and missing node IDs/names even when counts stay equal. Missing functions, classes, and methods (including `classes[].methods`) are classified against base/current source with the same strict parser. Only confirmed source deletions (and explicitly approved `unverifiedReplacements` files re-verified against deterministic `preflightBlockers` and the active `baseCommit`/`headCommit`, permitting only unverified `unknown` symbols as `status: "unverified-replaced"` while still requiring whole-file node coverage) are allowed; `still-present` symbols (even inside `--allow-unverified-files` files) and unapproved `unknown` symbols block publication and remain eligible for targeted retry, and every other modified file keeps full strict symbol validation.
 
 Before dropping dangling endpoints, merge records normalized edge candidates from fresh batches in `incremental-edge-candidates.json`, bound to the base/head commits. Every successful validation reconciles their source and target IDs against accepted symbol replacements, including first-pass updates that need no retry. Retry also preserves these alongside surviving current edges, so an edge to the initially omitted symbol can be restored after repair. Edges from `batch-existing.json` are not collected as fresh evidence.
 
